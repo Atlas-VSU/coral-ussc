@@ -2,7 +2,7 @@ import { rejectPaymentProof, verifyPaymentProof } from "@/firebase/payment/updat
 import { FineItem, ProofOfPayment, StudentFines } from "../../fines/types"
 import { generateReceiptId } from "../utils"
 import { getPendingPaymentHistory } from "@/firebase/payment/read/paymentHistory"
-import { getCurrentUserData, searchUserByStudentId } from "@/firebase/users"
+import { getCurrentUserData, resolvePaymentOwner } from "@/firebase/users"
 import { Member } from "../../members/types"
 import { rejectPaymentHistory, verifyPaymentHistory } from "@/firebase/payment/update/paymentHistory"
 import { markFineItemAsWaived, markFineItemsAsNotPending, markFineItemsAsPaid } from "@/firebase/fines/update/fineItemsStatus"
@@ -25,9 +25,13 @@ export const usePaymentApproval = () => {
     const user = useAuth();
     const _approvePayment = async (payment: ProofOfPayment) => {
         try {
-            const term = selected || await getActiveTerm();
+            const proofTerm =
+                payment.academicYear && payment.semester
+                    ? { AY: payment.academicYear, semester: payment.semester }
+                    : null;
+            const term = proofTerm || selected || await getActiveTerm();
             const verifier = await getCurrentUserData() as unknown as Member;
-            const paymentOwner = await searchUserByStudentId(payment.studentId);
+            const paymentOwner = await resolvePaymentOwner(payment.studentId, payment.userId);
             if (paymentOwner === null) {
                 toast.error("Payment owner not found, cannot verify payment.")
                 return;
@@ -95,9 +99,13 @@ export const usePaymentApproval = () => {
 
     const _rejectPayment = async (payment: ProofOfPayment, reason: string) => {
         try {
-            const term = selected || await getActiveTerm();
+            const proofTerm =
+                payment.academicYear && payment.semester
+                    ? { AY: payment.academicYear, semester: payment.semester }
+                    : null;
+            const term = proofTerm || selected || await getActiveTerm();
             const verifier = await getCurrentUserData() as unknown as Member;
-            const paymentOwner = await searchUserByStudentId(payment.studentId);
+            const paymentOwner = await resolvePaymentOwner(payment.studentId, payment.userId);
             if (paymentOwner === null) {
                 toast.error("Payment owner not found, cannot verify payment.")
                 return;
@@ -148,8 +156,12 @@ export const usePaymentApproval = () => {
 
     const _waiveFinePayment = async (fines: StudentFines, item: FineItem) => {
         try {
-            const term = selected || await getActiveTerm();
-            const paymentOwner = await searchUserByStudentId(fines.studentId);
+            const fineTerm =
+                fines.academicYear && fines.semester
+                    ? { AY: fines.academicYear, semester: fines.semester }
+                    : null;
+            const term = fineTerm || selected || await getActiveTerm();
+            const paymentOwner = await resolvePaymentOwner(fines.studentId, fines.userId);
             if (paymentOwner === null) {
                 toast.error("Payment owner not found, cannot verify payment.")
                 return;
