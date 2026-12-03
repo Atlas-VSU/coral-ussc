@@ -19,6 +19,7 @@ import { useClearancePage } from "../hooks/useClearancePage"
 import { ClearanceCard } from "./ClearanceCard"
 import { ClearanceTable } from "./ClearanceTable"
 import { LogManualPaymentDialog } from "./LogManualPaymentDialog"
+import { ExportPastClearancesDialog } from "./ExportPastClearancesDialog"
 import { CardGridSkeleton } from "@/components/organization/skeleton/CardGridSkeleton"
 import { ITEMS_PER_PAGE } from "../config"
 
@@ -70,6 +71,11 @@ export default function ClearancePage({ orgId }: ClearancePageProps) {
     handleSeedClearance,
     handleExport,
     isExporting,
+    pastExportOpen,
+    setPastExportOpen,
+    isExportingPast,
+    activeTermStartDate,
+    handleExportPastTermCleared,
   } = useClearancePage(orgId)
 
   useEffect(() => {
@@ -116,7 +122,8 @@ export default function ClearancePage({ orgId }: ClearancePageProps) {
         onViewChange={setViewMode}
         onRefresh={handleRefresh}
         onExport={handleExport}
-        isExporting={isExporting}
+        onOpenPastTermExport={() => setPastExportOpen(true)}
+        isExporting={isExporting || isExportingPast}
         isLoading={loading}
         disabled={loading}
       />
@@ -207,6 +214,14 @@ export default function ClearancePage({ orgId }: ClearancePageProps) {
         open={receiptOpen}
         onOpenChange={setReceiptOpen}
         data={receiptData}
+      />
+
+      <ExportPastClearancesDialog
+        open={pastExportOpen}
+        onOpenChange={setPastExportOpen}
+        defaultSinceDate={activeTermStartDate}
+        isExporting={isExportingPast}
+        onExport={handleExportPastTermCleared}
       />
     </div>
   )
