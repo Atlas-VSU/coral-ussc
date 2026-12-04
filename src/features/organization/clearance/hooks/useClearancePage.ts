@@ -19,10 +19,11 @@ import { ProofOfPayment } from "../../fines/types"
 import { usePaymentApproval } from "../../payments/hooks/usePaymentApproval"
 import { cacheService, CACHE_KEYS } from "@/services/cacheService";
 import { ITEMS_PER_PAGE } from "../config";
-import { fetchAllClearanceForExport, seedClearanceDocuments } from "@/firebase/clearance"
-import { exportClearanceToCSV } from "@/utils/exportUtils"
+import { fetchAllClearanceForExport, fetchPastTermClearedForExport, seedClearanceDocuments } from "@/firebase/clearance"
+import { exportClearanceToCSV, exportPastTermClearanceToCSV } from "@/utils/exportUtils"
 import { useTermPeriod } from "../../term/hooks/useTermPeriod"
 import { getOrgById } from "@/firebase/organization"
+import type { ExportPastClearancesOptions } from "../components/ExportPastClearancesDialog"
 
 export function useClearancePage(orgId: string | undefined) {
   const { user: currentUser } = useAuth()
@@ -35,8 +36,10 @@ export function useClearancePage(orgId: string | undefined) {
   const [needsSeed, setNeedsSeed] = useState(false)
   const [isSeeding, setIsSeeding] = useState(false)
   const [isExporting, setIsExporting] = useState(false)
+  const [pastExportOpen, setPastExportOpen] = useState(false)
+  const [isExportingPast, setIsExportingPast] = useState(false)
 
-  const { selected } = useTermPeriod()
+  const { active, selected } = useTermPeriod()
   const user = useAuth();
 
   const { clearances, loading, totalCount, setClearances, hardRefresh: baseHardRefresh, hasNextPage, stats, fetchStatsData, AY, sem } = useClearances(
@@ -337,6 +340,46 @@ export function useClearancePage(orgId: string | undefined) {
     }
   }
 
+  const activeTermStartDate = useMemo(() => {
+    const createdAt = active?.metadata?.createdAt;
+    if (!createdAt) return "";
+    const date = typeof createdAt.toDate === "function" ? createdAt.toDate() : new Date(String(createdAt));
+    if (Number.isNaN(date.getTime())) return "";
+    const year = date.getFullYear();
+    const month = String(date.getMonth() + 1).padStart(2, "0");
+    const day = String(date.getDate()).padStart(2, "0");
+    return `${year}-${month}-${day}`;
+  }, [active]);
+
+  const handleExportPastTermCleared = async (options: ExportPastClearancesOptions) => {
+    if (!orgId || isExportingPast) return;
+    setIsExportingPast(true);
+    try {
+      const records = await fetchPastTermClearedForExport(orgId, {
+        activeTerm: active ? { AY: active.AY, semester: active.semester } : null,
+        sinceDate: options.sinceDate,
+        nonEnrolledOnly: options.nonEnrolledOnly,
+      });
+      if (records.length === 0) {
+        toast.info("No past-term cleared records matched the selected filters.");
+        return;
+      }
+      const today = new Date();
+      const dateSlug = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
+      await exportPastTermClearanceToCSV(
+        records,
+        `past-term-clearances-cleared-${dateSlug}.csv`
+      );
+      toast.success(`Exported ${records.length} past-term cleared record${records.length === 1 ? "" : "s"}.`);
+      setPastExportOpen(false);
+    } catch (err) {
+      console.error("Past-term export failed:", err);
+      toast.error("Failed to export past-term cleared records. Please try again.");
+    } finally {
+      setIsExportingPast(false);
+    }
+  };
+
   return {
     // Data
     clearances,
@@ -353,6 +396,10 @@ export function useClearancePage(orgId: string | undefined) {
     needsSeed,
     isSeeding,
     isExporting,
+    pastExportOpen,
+    setPastExportOpen,
+    isExportingPast,
+    activeTermStartDate,
     
     // UI State
     search,
@@ -387,5 +434,6 @@ export function useClearancePage(orgId: string | undefined) {
     hardRefresh: handleHardRefresh,
     handleSeedClearance,
     handleExport,
+    handleExportPastTermCleared,
   }
 }

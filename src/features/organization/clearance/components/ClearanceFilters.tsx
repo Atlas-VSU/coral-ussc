@@ -1,7 +1,13 @@
 "use client"
 
-import { Download, RefreshCcw, Search, X } from "lucide-react"
+import { ChevronDown, Download, RefreshCcw, Search, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { ViewToggle } from "@/components/organization/general/ViewToggle"
 import type { ViewMode } from "@/components/organization/general/ViewToggle"
@@ -19,6 +25,7 @@ interface ClearanceFiltersProps {
   onViewChange: (v: ViewMode) => void
   onRefresh: () => void
   onExport: () => void
+  onOpenPastTermExport: () => void
   isExporting?: boolean
   isLoading?: boolean
   disabled?: boolean
@@ -35,6 +42,7 @@ export function ClearanceFilters({
   onViewChange,
   onRefresh,
   onExport,
+  onOpenPastTermExport,
   isExporting = false,
   isLoading,
   disabled = false,
@@ -135,16 +143,28 @@ export function ClearanceFilters({
           Refresh
         </Button>
 
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={onExport}
-          disabled={disabled || isLoading || isExporting}
-          className="w-full h-10"
-        >
-          <Download className={`h-4 w-4 mr-2 ${isExporting ? 'animate-bounce' : ''}`} />
-          {isExporting ? "Exporting…" : "Export CSV"}
-        </Button>
+        <DropdownMenu>
+          <DropdownMenuTrigger asChild>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={disabled || isLoading || isExporting}
+              className="w-full h-10"
+            >
+              <Download className={`h-4 w-4 mr-2 ${isExporting ? 'animate-bounce' : ''}`} />
+              {isExporting ? "Exporting…" : "Export CSV"}
+              <ChevronDown className="h-3.5 w-3.5 ml-1.5 opacity-70" />
+            </Button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end" className="w-64">
+            <DropdownMenuItem onClick={onExport}>
+              Selected Term Roster (CSV)
+            </DropdownMenuItem>
+            <DropdownMenuItem onClick={onOpenPastTermExport}>
+              Past-Term Cleared / Late Settlements (CSV)
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
 
         {hasActiveFilters && (
           <div className="pt-2 border-t border-gray-200">
@@ -213,16 +233,28 @@ export function ClearanceFilters({
             Refresh
           </Button>
 
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={onExport}
-            disabled={disabled || isLoading || isExporting}
-            className="h-9 px-3"
-          >
-            <Download className={`h-4 w-4 mr-2 ${isExporting ? 'animate-bounce' : ''}`} />
-            {isExporting ? "Exporting…" : "Export CSV"}
-          </Button>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={disabled || isLoading || isExporting}
+                className="h-9 px-3"
+              >
+                <Download className={`h-4 w-4 mr-2 ${isExporting ? 'animate-bounce' : ''}`} />
+                {isExporting ? "Exporting…" : "Export CSV"}
+                <ChevronDown className="h-3.5 w-3.5 ml-1.5 opacity-70" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-64">
+              <DropdownMenuItem onClick={onExport}>
+                Selected Term Roster (CSV)
+              </DropdownMenuItem>
+              <DropdownMenuItem onClick={onOpenPastTermExport}>
+                Past-Term Cleared / Late Settlements (CSV)
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
 
           {hasActiveFilters && (
             <Button

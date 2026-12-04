@@ -16,6 +16,7 @@ export type FineType = {
 export type ProofOfPayment = {
     id?: string;
     orgId: string;
+    userId?: string;
     userName: string;
     studentId: string;
     paymentType: string;
