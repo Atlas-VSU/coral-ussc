@@ -60,7 +60,14 @@ export const getActiveTerm = async () => {
             const snapshot = await getDocs(q);
             if (!snapshot.empty) {
                 const termDoc = snapshot.docs[0];
-                return { id: termDoc.id, AY: termDoc.data().AY, semester: termDoc.data().semester, isActive: termDoc.data().isActive } as Term;
+                return {
+                    id: termDoc.id,
+                    AY: termDoc.data().AY,
+                    semester: termDoc.data().semester,
+                    isActive: termDoc.data().isActive,
+                    metadata: termDoc.data().metadata,
+                    isDeleted: termDoc.data().isDeleted,
+                } as Term;
             }
             return null;
         },

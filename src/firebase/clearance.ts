@@ -1,4 +1,4 @@
-import { collection, doc, getDoc, getDocs, orderBy, query, serverTimestamp, Timestamp, updateDoc, where, writeBatch, limit, startAfter, getCountFromServer, queryEqual, QueryConstraint, DocumentData, QueryDocumentSnapshot } from "firebase/firestore";
+import { collection, doc, getDoc, getDocs, orderBy, query, serverTimestamp, Timestamp, updateDoc, where, writeBatch, limit, startAfter, getCountFromServer, queryEqual, QueryConstraint, DocumentData, QueryDocumentSnapshot, documentId } from "firebase/firestore";
 import { db } from "./firebase.config";
 import { BlockingItem, ClearanceStatus } from "@/features/organization/clearance/types";
 import { approvePaymentTransaction, checkFeeStatusForClearance, fetchFee, recordBulkManualPaymentAndUpdateClearance, recordManualPaymentAndUpdateClearance, rejectPaymentTransaction } from "./fees";
@@ -265,6 +265,91 @@ export const fetchAllClearanceForExport = async (
   if (excludeIdPrefix) {
     return records.filter(c => !c.studentId.startsWith(excludeIdPrefix));
   }
+  return records;
+};
+
+/**
+ * Fetches cleared clearance records from PAST (non-active) terms for an
+ * organization — intended for generating a supplementary CSV of late-settled
+ * past-term deficiencies (e.g., non-enrolled students who cleared holds after
+ * the past semester closed).
+ *
+ * Uses the existing composite index `(isArchived ASC, orgId ASC, status ASC, updatedAt DESC)`.
+ */
+export const fetchPastTermClearedForExport = async (
+  orgId: string,
+  options: {
+    activeTerm: { AY: string; semester: string } | null;
+    sinceDate?: Date | null;
+    nonEnrolledOnly?: boolean;
+  }
+): Promise<ClearanceStatus[]> => {
+  const { activeTerm, sinceDate = null, nonEnrolledOnly = true } = options;
+
+  const constraints: QueryConstraint[] = [
+    where("orgId", "==", orgId),
+    where("isArchived", "==", false),
+    where("status", "==", "cleared"),
+  ];
+
+  if (sinceDate) {
+    constraints.push(where("updatedAt", ">=", Timestamp.fromDate(sinceDate)));
+  }
+
+  constraints.push(orderBy("updatedAt", "desc"));
+
+  const snapshot = await getDocs(query(collection(db, "clearanceStatus"), ...constraints));
+  const sinceMs = sinceDate ? sinceDate.getTime() : null;
+
+  let records = snapshot.docs
+    .map((docSnap) => ({ id: docSnap.id, ...docSnap.data() } as ClearanceStatus))
+    .filter((record) => {
+      if (
+        activeTerm &&
+        record.academicYear === activeTerm.AY &&
+        record.semester === activeTerm.semester
+      ) {
+        return false;
+      }
+
+      if (sinceMs !== null) {
+        const effectiveTs = record.clearanceDate ?? record.updatedAt;
+        const effectiveMs =
+          typeof effectiveTs?.toMillis === "function" ? effectiveTs.toMillis() : null;
+        if (effectiveMs !== null && effectiveMs < sinceMs) {
+          return false;
+        }
+      }
+
+      return true;
+    });
+
+  if (nonEnrolledOnly && records.length > 0) {
+    const uniqueUserIds = Array.from(new Set(records.map((r) => r.userId).filter(Boolean)));
+    const retiredUserIds = new Set<string>();
+    const CHUNK = 30;
+    for (let i = 0; i < uniqueUserIds.length; i += CHUNK) {
+      const chunk = uniqueUserIds.slice(i, i + CHUNK);
+      const userSnap = await getDocs(
+        query(collection(db, "users"), where(documentId(), "in", chunk))
+      );
+      userSnap.docs.forEach((d) => {
+        if (d.data().isDeleted === true) {
+          retiredUserIds.add(d.id);
+        }
+      });
+    }
+    records = records.filter((r) => retiredUserIds.has(r.userId));
+  }
+
+  records.sort((a, b) => {
+    const nameCmp = (a.userName || "").localeCompare(b.userName || "");
+    if (nameCmp !== 0) return nameCmp;
+    const ayCmp = (b.academicYear || "").localeCompare(a.academicYear || "");
+    if (ayCmp !== 0) return ayCmp;
+    return (b.semester || "").localeCompare(a.semester || "");
+  });
+
   return records;
 };
 
