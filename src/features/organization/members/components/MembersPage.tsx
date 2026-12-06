@@ -66,6 +66,8 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { SelfRegisteredTab } from "@/features/organization/members/components/SelfRegisteredTab";
 import { useSelfRegistrations } from "@/features/organization/members/hooks/useSelfRegistrations";
+import { RecordUpdateRequestsTab } from "@/features/organization/members/components/RecordUpdateRequestsTab";
+import { useRecordUpdateRequests } from "@/features/organization/members/hooks/useRecordUpdateRequests";
 
 export function MembersPage() {
   const {
@@ -103,6 +105,16 @@ export function MembersPage() {
     handleViewModeChange,
     refreshData,
   } = usePaginatedMembers();
+
+  const {
+    requests: recordUpdateRequests,
+    pendingCount: updateReqPendingCount,
+    isLoading: isLoadingUpdateRequests,
+    processing: updateReqProcessing,
+    refresh: refreshUpdateRequests,
+    approve: approveUpdateRequest,
+    reject: rejectUpdateRequest,
+  } = useRecordUpdateRequests({ onApproved: refreshData });
 
   // ─── Local UI state ──────────────────────────────────────────────────────
   const [isFormOpen, setIsFormOpen] = useState(false);
@@ -338,6 +350,17 @@ export function MembersPage() {
               </Badge>
             )}
           </TabsTrigger>
+          <TabsTrigger value="update-requests" className="gap-2">
+            Update Requests
+            {updateReqPendingCount > 0 && (
+              <Badge
+                variant="secondary"
+                className="bg-amber-100 text-amber-700 px-1.5"
+              >
+                {updateReqPendingCount}
+              </Badge>
+            )}
+          </TabsTrigger>
         </TabsList>
 
         <TabsContent value="all" className="flex flex-col gap-6">
@@ -418,6 +441,17 @@ export function MembersPage() {
             processing={selfRegProcessing}
             onAccept={acceptSelfRegistration}
             onReject={rejectSelfRegistration}
+          />
+        </TabsContent>
+
+        <TabsContent value="update-requests">
+          <RecordUpdateRequestsTab
+            requests={recordUpdateRequests}
+            isLoading={isLoadingUpdateRequests}
+            processing={updateReqProcessing}
+            onRefresh={refreshUpdateRequests}
+            onApprove={approveUpdateRequest}
+            onReject={rejectUpdateRequest}
           />
         </TabsContent>
       </Tabs>
