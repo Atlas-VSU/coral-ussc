@@ -19,6 +19,11 @@ interface PaymentsFiltersProps {
   onSearchClear: () => void;                 // clear button
   onStatusChange: (status: string) => void;
   statusFilter: string;
+  defaultStatusFilter?: string;
+  sortOrder?: "asc" | "desc";
+  onSortOrderChange?: (order: "asc" | "desc") => void;
+  onClearAll?: () => void;
+  isSearching?: boolean;
   onRefresh: () => void;
   disabled?: boolean;
   viewMode: ViewMode;
@@ -33,6 +38,11 @@ export function PaymentsFilters({
   onSearchClear,
   onStatusChange,
   statusFilter,
+  defaultStatusFilter = "all",
+  sortOrder = "asc",
+  onSortOrderChange,
+  onClearAll,
+  isSearching = false,
   onRefresh,
   disabled = false,
   viewMode,
@@ -46,14 +56,24 @@ export function PaymentsFilters({
   const lightSelectContentClass = "bg-white text-black border-gray-200";
   const lightSelectItemClass = "text-black focus:bg-green-50 focus:text-black";
 
+  const showPendingDateSort = showStatusFilter && statusFilter === "pending" && !!onSortOrderChange;
+
   const handleClearAll = () => {
+    if (onClearAll) {
+      onClearAll();
+      return;
+    }
     onSearchClear();
     if (showStatusFilter) {
-      onStatusChange("all");
+      onStatusChange(defaultStatusFilter);
     }
+    onSortOrderChange?.("asc");
   };
 
-  const hasActiveFilters = searchTerm || (showStatusFilter && statusFilter !== "all");
+  const hasActiveFilters =
+    Boolean(searchTerm) ||
+    (showStatusFilter && statusFilter !== defaultStatusFilter) ||
+    (showPendingDateSort && !isSearching && sortOrder !== "asc");
 
   // Shared search input — used in both mobile and desktop layouts
   const SearchInput = (
@@ -129,6 +149,29 @@ export function PaymentsFilters({
           </Select>
         )}
 
+        {showPendingDateSort && (
+          <Select
+            value={sortOrder}
+            onValueChange={(value) => onSortOrderChange(value as "asc" | "desc")}
+            disabled={disabled || isSearching}
+          >
+            <SelectTrigger
+              className={`w-full h-10 ${lightSelectTriggerClass}`}
+              title={isSearching ? "Date sorting is unavailable while searching" : undefined}
+            >
+              <SelectValue placeholder="Sort by date submitted" />
+            </SelectTrigger>
+            <SelectContent className={lightSelectContentClass}>
+              <SelectItem value="asc" className={lightSelectItemClass}>
+                Date Submitted (Oldest)
+              </SelectItem>
+              <SelectItem value="desc" className={lightSelectItemClass}>
+                Date Submitted (Newest)
+              </SelectItem>
+            </SelectContent>
+          </Select>
+        )}
+
         <Button
           variant="outline"
           size="sm"
@@ -195,6 +238,29 @@ export function PaymentsFilters({
                 </SelectItem>
                 <SelectItem value="rejected" className={lightSelectItemClass}>
                   Rejected
+                </SelectItem>
+              </SelectContent>
+            </Select>
+          )}
+
+          {showPendingDateSort && (
+            <Select
+              value={sortOrder}
+              onValueChange={(value) => onSortOrderChange(value as "asc" | "desc")}
+              disabled={disabled || isSearching}
+            >
+              <SelectTrigger
+                className={`w-[205px] h-9 ${lightSelectTriggerClass}`}
+                title={isSearching ? "Date sorting is unavailable while searching" : undefined}
+              >
+                <SelectValue placeholder="Sort by date submitted" />
+              </SelectTrigger>
+              <SelectContent className={lightSelectContentClass}>
+                <SelectItem value="asc" className={lightSelectItemClass}>
+                  Date Submitted (Oldest)
+                </SelectItem>
+                <SelectItem value="desc" className={lightSelectItemClass}>
+                  Date Submitted (Newest)
                 </SelectItem>
               </SelectContent>
             </Select>

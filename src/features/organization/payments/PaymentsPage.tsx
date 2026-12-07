@@ -34,7 +34,9 @@ export default function PaymentsPage() {
     // tab
     dataView, handleTabChange,
     // submissions
-    search, setSearch, filterStatus, setFilterStatus,
+    search, setSearch, activeSearch, filterStatus, setFilterStatus,
+    defaultStatusFilter, resetFilterStatusToDefault,
+    sortOrder, setSortOrder,
     selectedPayment, setSelectedPayment,
     reviewOpen, setReviewOpen,
     viewMode, setViewMode,
@@ -94,9 +96,9 @@ export default function PaymentsPage() {
   }
 
   const handleSubmissionsRefresh = () => {
-    handleSearchClear()
-    setFilterStatus("all")
-    refetchPayments()
+    setSearchTerm("")
+    setSearch("")
+    refetchPayments({ resetFilters: true })
   }
 
   // Unpaid tab handlers
@@ -132,16 +134,7 @@ export default function PaymentsPage() {
     setReceiptOpen(true)
   }
 
-  const handleRefresh = async () => {
-    setUnpaidSearch("");
-    setUnpaidPage(1);
-    setFilterStatus("all");
-    if (dataView === "submissions") {
-      await refetchPayments();
-    } else {
-      await refetchUnpaids();
-    }
-  }
+  const isSearchingSubmissions = Boolean(activeSearch.trim())
 
   return (
     <div className="flex flex-col gap-6 pb-5 lg:pb-0">
@@ -227,10 +220,22 @@ export default function PaymentsPage() {
           onSearchCommit={handleSearchCommit}
           onSearchClear={handleSearchClear}
           statusFilter={filterStatus}
+          defaultStatusFilter={defaultStatusFilter}
           onStatusChange={(v) => {
             setFilterStatus(v)
+            if (v === "pending") setSortOrder("asc")
             setSubmissionPage(1)
           }}
+          sortOrder={sortOrder}
+          onSortOrderChange={(order) => {
+            setSortOrder(order)
+            setSubmissionPage(1)
+          }}
+          onClearAll={() => {
+            handleSearchClear()
+            resetFilterStatusToDefault()
+          }}
+          isSearching={isSearchingSubmissions}
           viewMode={viewMode}
           onViewChange={setViewMode}
           onRefresh={handleSubmissionsRefresh}
@@ -279,6 +284,12 @@ export default function PaymentsPage() {
             isLoading={isLoading}
             totalCount={totalSubmissionCount}
             filterStatus={filterStatus}
+            sortOrder={sortOrder}
+            onSortOrderChange={(order) => {
+              setSortOrder(order)
+              setSubmissionPage(1)
+            }}
+            isSearching={isSearchingSubmissions}
           />
         ) : (
           <UnpaidTab

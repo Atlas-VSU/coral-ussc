@@ -35,10 +35,34 @@ export function usePayments() {
   const [searchCount, setSearchCount] = useState(0)
   const [unpaidSearch, setUnpaidSearch] = useState("")
   const [unpaidSearchCount, setUnpaidSearchCount] = useState(0)
-  const [filterStatus, setFilterStatus] = useState<string>("all")
+  const [filterStatus, setFilterStatusState] = useState<string>("pending")
+  const [sortOrder, setSortOrder] = useState<"asc" | "desc">("asc")
+  const [hasLoadedStats, setHasLoadedStats] = useState(false)
+  const [refreshNonce, setRefreshNonce] = useState(0)
+  const hasUserSelectedStatusRef = useRef(false)
+  const termKey = selected ? `${selected.AY}::${selected.semester}` : null
+  const [trackedTermKey, setTrackedTermKey] = useState<string | null>(termKey)
+  const isTermTransition = trackedTermKey !== null && termKey !== null && termKey !== trackedTermKey
+
+  useEffect(() => {
+    submissionsCursorsRef.current = {};
+  }, [filterStatus, sortOrder, search, selected]);
+
+  useEffect(() => {
+    if (termKey === trackedTermKey) return;
+    setTrackedTermKey(termKey);
+    if (trackedTermKey !== null && termKey !== null) {
+      hasUserSelectedStatusRef.current = false;
+      submissionsCursorsRef.current = {};
+      setHasLoadedStats(false);
+      setFilterStatusState("pending");
+      setSortOrder("asc");
+      setSubmissionPage(1);
+    }
+  }, [termKey, trackedTermKey]);
 
   // Refresh locks to prevent spam
-  const [isRefreshingSubmissions, setIsRefreshingSubmissions] = useState(false)
+  const isRefreshingSubmissionsRef = useRef(false)
   const [isRefreshingUnpaid, setIsRefreshingUnpaid] = useState(false)
 
   const [stats, setStats] = useState({
@@ -48,8 +72,31 @@ export function usePayments() {
     unpaid: 0,
   })
 
+  const defaultStatusFilter = !hasLoadedStats || stats.pending > 0 ? "pending" : "all";
+  const submissionPageRef = useRef(submissionPage);
+  const defaultStatusFilterRef = useRef(defaultStatusFilter);
+
+  useEffect(() => {
+    submissionPageRef.current = submissionPage;
+  }, [submissionPage]);
+
+  useEffect(() => {
+    defaultStatusFilterRef.current = defaultStatusFilter;
+  }, [defaultStatusFilter]);
+
+  const setFilterStatus = useCallback((status: string) => {
+    hasUserSelectedStatusRef.current = true;
+    setFilterStatusState(status);
+  }, []);
+
+  const resetFilterStatusToDefault = useCallback(() => {
+    hasUserSelectedStatusRef.current = false;
+    setFilterStatusState(defaultStatusFilterRef.current);
+    setSortOrder("asc");
+  }, []);
+
   // ── Stats (Isolated and Cached) ───────────────────────────────────────────
-  const fetchStats = useCallback(async (orgId: string) => {
+  const fetchStats = useCallback(async (orgId: string): Promise<{ pending: number; approved: number; declined: number } | null> => {
     const cacheKey = `payments:stats:${orgId}:${selected?.AY}-${selected?.semester}`;
     const cached = cacheService.get(cacheKey);
     
@@ -59,7 +106,8 @@ export function usePayments() {
          ? (cached as any).data 
          : cached;
        setStats(prev => ({ ...prev, ...statsData }));
-       return;
+       setHasLoadedStats(true);
+       return statsData as { pending: number; approved: number; declined: number };
     }
 
     try {
@@ -72,14 +120,18 @@ export function usePayments() {
       const newStats = { pending, approved, declined };
       cacheService.set(cacheKey, newStats, 5 * 60 * 1000); // 5 minute cache
       setStats(prev => ({ ...prev, ...newStats }));
+      setHasLoadedStats(true);
+      return newStats;
     } catch (err) {
       console.error("Failed to load stats:", err);
+      return null;
     }
   }, [selected]);
 
   // ── Fetch proof of payments ───────────────────────────────────────────────
   const fetchPayments = useCallback(async () => {
     const requestId = ++fetchRequestIdRef.current;
+    let redirectingStatus = false;
     setLoadingSubmissions(true);
 
     try {
@@ -88,7 +140,19 @@ export function usePayments() {
       if (!currentUser?.id) return;
       
       currentOrgIdRef.current = currentUser.orgId!;
-      fetchStats(currentUser.orgId!); // Trigger stats fetch safely
+      const latestStats = await fetchStats(currentUser.orgId!);
+      if (requestId !== fetchRequestIdRef.current) return;
+
+      // Default to "pending" when pending submissions exist and "all" otherwise,
+      // unless the user explicitly selected a status filter.
+      if (!hasUserSelectedStatusRef.current && !search && latestStats) {
+        const targetDefault = latestStats.pending > 0 ? "pending" : "all";
+        if (filterStatus !== targetDefault) {
+          redirectingStatus = true;
+          setFilterStatusState(targetDefault);
+          return;
+        }
+      }
 
       // Retrieve the cursor for the current page
       const cursor = submissionPage > 1 
@@ -102,7 +166,8 @@ export function usePayments() {
         search,
         filterStatus, 
         !!search,
-        selected
+        selected,
+        sortOrder
       );
 
       if (requestId !== fetchRequestIdRef.current) return;
@@ -125,15 +190,16 @@ export function usePayments() {
         console.error(error);
       }
     } finally {
-      if (requestId === fetchRequestIdRef.current) {
+      if (!redirectingStatus && requestId === fetchRequestIdRef.current) {
         setLoadingSubmissions(false);
       }
     }
-  }, [submissionPage, search, filterStatus, fetchStats, selected]);
+  }, [submissionPage, search, filterStatus, sortOrder, fetchStats, selected]);
 
   useEffect(() => { 
+    if (isTermTransition) return;
     fetchPayments();
-  }, [fetchPayments]);
+  }, [fetchPayments, isTermTransition, refreshNonce]);
 
   // ── Fetch Unpaid Records ──────────────────────────────────────────────────
   const fetchUnpaid = useCallback(async () => {
@@ -199,26 +265,42 @@ export function usePayments() {
 
 
   // ── Hard refresh ──────────────────────────────────────────────────────────
-  const hardRefreshSubmissions = useCallback(async () => {
-    if (isRefreshingSubmissions) return;
-    setIsRefreshingSubmissions(true);
+  const hardRefreshSubmissions = useCallback(async (options?: { resetFilters?: boolean }) => {
+    if (isRefreshingSubmissionsRef.current) return;
+    isRefreshingSubmissionsRef.current = true;
+    setLoadingSubmissions(true);
 
     try {
-      const currentUser = await getCurrentUserData() as unknown as Member;
-      if (currentUser) {
-        cacheService.invalidate(CACHE_KEYS.proofOfPayments(currentUser.orgId!));
-        cacheService.invalidate(`payments:stats:${currentUser.orgId}`);
-        cacheService.invalidateByPrefix('payments:proof:')
+      const orgId =
+        currentOrgIdRef.current ||
+        ((await getCurrentUserData()) as unknown as Member | null)?.orgId;
+      if (orgId) {
+        cacheService.invalidate(CACHE_KEYS.proofOfPayments(orgId));
+        cacheService.invalidateByPrefix(`payments:stats:${orgId}`);
+        cacheService.invalidateByPrefix(`payments:count:${orgId}`);
+        cacheService.invalidateByPrefix("payments:proof:");
       }
-      
-      // Wipe ONLY the current page's cursor to force a fresh fetch of this view
-      submissionsCursorsRef.current[submissionPage - 1] = undefined;
-      
-      await fetchPayments();
+
+      if (options?.resetFilters) {
+        hasUserSelectedStatusRef.current = false;
+        submissionsCursorsRef.current = {};
+        setSearch("");
+        setSubmissionPage(1);
+        setFilterStatusState(defaultStatusFilterRef.current);
+        setSortOrder("asc");
+      } else {
+        // Wipe ONLY the current page's cursor to force a fresh fetch of this view
+        submissionsCursorsRef.current[submissionPageRef.current - 1] = undefined;
+      }
+
+      setRefreshNonce((n) => n + 1);
+    } catch (error) {
+      console.error("Failed to refresh submissions:", error);
+      setLoadingSubmissions(false);
     } finally {
-      setIsRefreshingSubmissions(false);
+      isRefreshingSubmissionsRef.current = false;
     }
-  }, [isRefreshingSubmissions, submissionPage, fetchPayments]);
+  }, []);
 
   const hardRefreshUnpaid = useCallback(async () => {
     if (isRefreshingUnpaid) return;
@@ -272,6 +354,10 @@ export function usePayments() {
     currentOrgIdRef,
     filterStatus,
     setFilterStatus,
+    defaultStatusFilter,
+    resetFilterStatusToDefault,
+    sortOrder,
+    setSortOrder,
     stats, 
     setStats,
     AY: selected?.AY || "",

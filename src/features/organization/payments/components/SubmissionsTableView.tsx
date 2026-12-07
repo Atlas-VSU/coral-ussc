@@ -1,6 +1,6 @@
 "use client"
 
-import { Eye } from "lucide-react"
+import { ArrowDown, ArrowUp, Eye } from "lucide-react"
 import { statusConfig } from "../config"
 import { ProofOfPayment } from "../../fines/types"
 import { Badge } from "@/components/ui/badge"
@@ -15,9 +15,23 @@ interface SubmissionsTableViewProps {
   onOpenReview: (p: ProofOfPayment) => void
   isLoading?: boolean
   filterStatus?: string
+  sortOrder?: "asc" | "desc"
+  onSortOrderChange?: (order: "asc" | "desc") => void
+  isSearching?: boolean
 }
 
-export function SubmissionsTableView({ paginated, totalCount, onOpenReview, isLoading, filterStatus = "all" }: SubmissionsTableViewProps) {
+export function SubmissionsTableView({
+  paginated,
+  totalCount,
+  onOpenReview,
+  isLoading,
+  filterStatus = "pending",
+  sortOrder = "asc",
+  onSortOrderChange,
+  isSearching = false,
+}: SubmissionsTableViewProps) {
+  const canSortSubmitted = filterStatus === "pending" && !isSearching && !!onSortOrderChange
+
   return (
     <div className="overflow-x-auto">
       <Table>
@@ -27,7 +41,29 @@ export function SubmissionsTableView({ paginated, totalCount, onOpenReview, isLo
             <TableHead className="hidden sm:table-cell">Type</TableHead>
             <TableHead>Amount</TableHead>
             <TableHead className="hidden md:table-cell">Receipt ID</TableHead>
-            <TableHead className="hidden sm:table-cell">Submitted</TableHead>
+            <TableHead
+              className="hidden sm:table-cell"
+              aria-sort={canSortSubmitted ? (sortOrder === "asc" ? "ascending" : "descending") : undefined}
+            >
+              {canSortSubmitted ? (
+                <button
+                  type="button"
+                  onClick={() => onSortOrderChange(sortOrder === "desc" ? "asc" : "desc")}
+                  disabled={isLoading}
+                  className="inline-flex items-center gap-1 font-medium text-foreground hover:text-primary transition-colors disabled:opacity-50"
+                  title={`Sort by date submitted (${sortOrder === "desc" ? "oldest first" : "newest first"})`}
+                >
+                  <span>Submitted</span>
+                  {sortOrder === "asc" ? (
+                    <ArrowUp className="size-3.5 text-primary" />
+                  ) : (
+                    <ArrowDown className="size-3.5 text-primary" />
+                  )}
+                </button>
+              ) : (
+                "Submitted"
+              )}
+            </TableHead>
             <TableHead>Status</TableHead>
             <TableHead>Actions</TableHead>
           </TableRow>
