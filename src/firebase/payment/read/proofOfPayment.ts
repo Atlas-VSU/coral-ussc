@@ -28,7 +28,8 @@ export const getProofOfPaymentsPaginated = async (
   searchTerm: string = "",
   statusFilter: string = "all",
   needCount: boolean = false,
-  selectedTerm?: { AY: string; semester: string } | null
+  selectedTerm?: { AY: string; semester: string } | null,
+  sortOrder: "asc" | "desc" = "asc"
 ) => {
     const proofOfPaymentsRef = collection(db, "proofOfPayments");
     const term = selectedTerm || await getActiveTerm();
@@ -54,6 +55,8 @@ export const getProofOfPaymentsPaginated = async (
     constraints.push(where(searchField, ">=", normalizedSearch));
     constraints.push(where(searchField, "<=", normalizedSearch + "\uf8ff"));
     constraints.push(orderBy(searchField));
+  } else if (statusFilter === "pending") {
+    constraints.push(orderBy("submittedAt", sortOrder));
   } else {
     constraints.push(orderBy("updatedAt", "desc"));
   }
