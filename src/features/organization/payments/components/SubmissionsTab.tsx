@@ -16,11 +16,15 @@ interface SubmissionsTabProps {
   isLoading?: boolean
   totalCount: number
   filterStatus?: string
+  sortOrder?: "asc" | "desc"
+  onSortOrderChange?: (order: "asc" | "desc") => void
+  isSearching?: boolean
 }
 
 export function SubmissionsTab({
   paginated, totalPages, currentPage, viewMode,
-  onPageChange, onOpenReview, isLoading, totalCount, filterStatus = "all"
+  onPageChange, onOpenReview, isLoading, totalCount, filterStatus = "pending",
+  sortOrder = "asc", onSortOrderChange, isSearching = false,
 }: SubmissionsTabProps) {
 
   return (
@@ -40,7 +44,16 @@ export function SubmissionsTab({
         {viewMode === "card" ? (
           <SubmissionsCardView paginated={paginated} onOpenReview={onOpenReview} isLoading={isLoading} filterStatus={filterStatus} />
         ) : (
-          <SubmissionsTableView paginated={paginated} totalCount={totalCount} onOpenReview={onOpenReview} isLoading={isLoading} filterStatus={filterStatus} />
+          <SubmissionsTableView
+            paginated={paginated}
+            totalCount={totalCount}
+            onOpenReview={onOpenReview}
+            isLoading={isLoading}
+            filterStatus={filterStatus}
+            sortOrder={sortOrder}
+            onSortOrderChange={onSortOrderChange}
+            isSearching={isSearching}
+          />
         )}
         <DataPagination
           currentPage={currentPage}
