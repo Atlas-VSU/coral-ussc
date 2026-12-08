@@ -4,6 +4,7 @@ import { Fee } from "@/features/organization/fees/types";
 import { cacheService, CACHE_KEYS } from "@/services/cacheService";
 import { getCurrentUserData } from "@/firebase/users";
 import { Member } from "@/features/organization/members/types";
+import { computeSettledBalance } from "@/firebase/payment/balanceGuard";
 
 // Centralized error handler
 const handleFirestoreError = (error: any, context: string) => {
@@ -22,12 +23,23 @@ export const recalculateFees = async (feeId: string, payment?: number | null) =>
 
         const feeData = feeDoc.data() as Fee;
         let newPaidAmount = feeData.paidAmount || 0;
-        
-        if (payment != null) {
-            newPaidAmount += payment;
+        let newBalance = Math.max(0, feeData.amount - newPaidAmount);
+
+        if (payment != null && payment > 0) {
+            const settlement = computeSettledBalance(feeData.amount, newPaidAmount, payment);
+            if (settlement.alreadySettled) {
+                return {
+                    success: false,
+                    alreadyPaid: true,
+                    balance: 0,
+                    status: "paid",
+                    userId: feeData.userId,
+                };
+            }
+            newPaidAmount = settlement.newPaidAmount;
+            newBalance = settlement.newBalance;
         }
 
-        const newBalance = Math.max(0, feeData.amount - newPaidAmount);
         let newStatus = "unpaid";
         
         if (newBalance <= 0) {
