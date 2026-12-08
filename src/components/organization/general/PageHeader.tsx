@@ -16,7 +16,7 @@ export function PageHeader({ title, context, description, action, className, var
     <div
       className={cn(
         "flex flex-col gap-1",
-        action && "sm:flex-row sm:items-start sm:justify-between",
+        action && "gap-4 md:flex-row md:items-center md:justify-between md:gap-6",
         className,
       )}
     >
@@ -46,7 +46,7 @@ export function PageHeader({ title, context, description, action, className, var
           )}>{description}</p>
         )}
       </div>
-      {action && <div className="shrink-0 self-start">{action}</div>}
+      {action && <div className="w-full shrink-0 md:w-auto">{action}</div>}
     </div>
   )
 }
