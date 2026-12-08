@@ -270,7 +270,8 @@ export const createBulkOfflineProofOfPayment = async (
     throw new Error("Active term not found.");
   }
 
-  const verifierName = `${currentUser.firstName} ${currentUser.lastName}`.trim();
+  const verifierId = currentUser.id || (currentUser as any).uid || "";
+  const verifierName = `${currentUser.firstName || ""} ${currentUser.lastName || ""}`.trim();
   const clearanceId = buildClearanceId(userId, currentUser.orgId, currentUser.accessLevel as number, activeTerm);
   const clearanceRef = doc(db, "clearanceStatus", clearanceId);
   const proofRef = doc(collection(db, "proofOfPayments"));
@@ -370,7 +371,7 @@ export const createBulkOfflineProofOfPayment = async (
           gcashReference: payment.referenceNumber || null,
           status: PaymentStatus.VERIFIED,
           paidAt: now,
-          verifiedBy: currentUser.id!,
+          verifiedBy: verifierId,
           verifiedByName: verifierName,
           verifiedAt: date ? date : now,
           rejectionReason: null,
@@ -442,7 +443,7 @@ export const createBulkOfflineProofOfPayment = async (
           gcashReference: payment.referenceNumber || null,
           status: PaymentStatus.VERIFIED,
           paidAt: now,
-          verifiedBy: currentUser.id!,
+          verifiedBy: verifierId,
           verifiedByName: verifierName,
           verifiedAt: date ? date : now,
           rejectionReason: null,
@@ -495,7 +496,7 @@ export const createBulkOfflineProofOfPayment = async (
       semester: activeTerm.semester,
       metadata: { items: settledItems },
       itemKeys: feeItemKeys ?? [],
-      verifiedBy: currentUser.id!,
+      verifiedBy: verifierId,
       verifiedByName: verifierName,
       verifiedAt: date ? date : now,
       receiptCode: receipt,

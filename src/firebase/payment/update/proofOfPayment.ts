@@ -46,10 +46,10 @@ export const verifyPaymentProof = async (proofOfPayment: ProofOfPayment, verifie
                 throw new PaymentAlreadySettledError();
             }
             transaction.update(docRef, {
-                verifiedBy: verifier.id,
-                verifiedByName: verifier.firstName + " " + verifier.lastName,
+                verifiedBy: verifier.id || (verifier as any).uid || "",
+                verifiedByName: `${verifier.firstName || ""} ${verifier.lastName || ""}`.trim(),
                 verifiedAt: Timestamp.now(),
-                receiptCode: receipt,
+                receiptCode: receipt ?? "",
                 status: PaymentStatus.VERIFIED,
                 updatedAt: Timestamp.now(),
             });

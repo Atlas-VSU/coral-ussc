@@ -63,7 +63,8 @@ export const addOfflineFinesPayment = async (
     try {
         const org = await getOrgById(fines.orgId || currentUser.orgId!);
         const receiptCode = generateReceiptId(org?.shortName || "USSC");
-        const verifierName = `${currentUser.firstName} ${currentUser.lastName}`.trim();
+        const verifierId = currentUser.id || (currentUser as any).uid || "";
+        const verifierName = `${currentUser.firstName || ""} ${currentUser.lastName || ""}`.trim();
         const fineItems = await getFineItemsByFineId(fines.id!);
 
         const fineRef = doc(db, "fines", fines.id!);
@@ -145,7 +146,7 @@ export const addOfflineFinesPayment = async (
                 semester: activeTerm.semester,
                 metadata: { items: receiptItems },
                 itemKeys: receiptItems.map((i) => i.refId),
-                verifiedBy: currentUser.id!,
+                verifiedBy: verifierId,
                 verifiedByName: verifierName,
                 verifiedAt: now,
                 receiptCode,
