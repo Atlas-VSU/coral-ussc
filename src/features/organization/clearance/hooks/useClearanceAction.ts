@@ -14,6 +14,7 @@ import { ReceiptData } from "@/components/organization/receipt/PaymentReceiptDia
 import { set } from "zod"
 import { cacheService, CACHE_KEYS } from "@/services/cacheService"
 import { useTermPeriod } from "../../term/hooks/useTermPeriod"
+import { isAlreadySettledError, isOfflinePaymentError } from "@/firebase/payment/balanceGuard"
 
 
 export function useClearanceActions(
@@ -174,8 +175,12 @@ export function useClearanceActions(
         return { ...cl, blockingItems: updatedBlocking, status: overallStatus }
       }))
     } catch (error) {
+      if (isAlreadySettledError(error) || isOfflinePaymentError(error)) {
+        throw error
+      }
       console.error("Action failed:", error)
       toast.error("Something went wrong while updating clearance")
+      throw error
     }
   }, [setClearances, currentUser]) // clearances removed from dependencies
 

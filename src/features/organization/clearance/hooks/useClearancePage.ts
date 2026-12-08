@@ -24,6 +24,7 @@ import { exportClearanceToCSV, exportPastTermClearanceToCSV } from "@/utils/expo
 import { useTermPeriod } from "../../term/hooks/useTermPeriod"
 import { getOrgById } from "@/firebase/organization"
 import type { ExportPastClearancesOptions } from "../components/ExportPastClearancesDialog"
+import { isAlreadySettledError, isOfflinePaymentError } from "@/firebase/payment/balanceGuard"
 
 export function useClearancePage(orgId: string | undefined) {
   const { user: currentUser } = useAuth()
@@ -38,6 +39,7 @@ export function useClearancePage(orgId: string | undefined) {
   const [isExporting, setIsExporting] = useState(false)
   const [pastExportOpen, setPastExportOpen] = useState(false)
   const [isExportingPast, setIsExportingPast] = useState(false)
+  const isLoggingPaymentRef = useRef(false)
 
   const { active, selected } = useTermPeriod()
   const user = useAuth();
@@ -217,12 +219,23 @@ export function useClearancePage(orgId: string | undefined) {
   }
 
   const handleLogPayment = async () => {
-    const org = await getOrgById(user.user?.orgId!)
-    if (!logPaymentTarget || selection.selectedRefIds.size === 0 || !org) return
+    if (isLoggingPaymentRef.current) return
+    if (!logPaymentTarget || selection.selectedRefIds.size === 0) return
+    if (typeof navigator !== "undefined" && !navigator.onLine) {
+      toast.error("You appear to be offline. Please check your internet connection and try again.")
+      return
+    }
 
+    isLoggingPaymentRef.current = true
     setIsProcessing(true)
-    const receipt = generateReceiptId(org.shortName);
     try {
+      const org = await getOrgById(user.user?.orgId!)
+      if (!org) {
+        toast.error("Organization not found")
+        return
+      }
+
+      const receipt = generateReceiptId(org.shortName);
       await logManualPayment(
         logPaymentTarget.id,
         Array.from(selection.selectedRefIds),
@@ -235,7 +248,14 @@ export function useClearancePage(orgId: string | undefined) {
       cacheService.invalidate(CACHE_KEYS.clearanceDoc(logPaymentTarget.id));
       
       idCounter.current += 1
-      const currentUser = await getCurrentUserData() as unknown as Member;
+      let verifierName = currentUser ? `${currentUser.firstName} ${currentUser.lastName}`.trim() : "Admin";
+      try {
+        const freshUser = await getCurrentUserData() as unknown as Member;
+        if (freshUser) verifierName = `${freshUser.firstName} ${freshUser.lastName}`.trim();
+      } catch {
+        // Fallback to auth context name if post-commit user fetch fails
+      }
+
       setReceiptData({
         receiptId: receipt,
         studentName: logPaymentTarget.userName,
@@ -247,7 +267,7 @@ export function useClearancePage(orgId: string | undefined) {
         })),
         total: selection.total,
         date: new Date().toLocaleString(),
-        verifiedByName: currentUser.firstName + " " + currentUser.lastName,
+        verifiedByName: verifierName,
         paymentMethod: "Cash",
         AY: selected!.AY,
         semester: selected!.semester,
@@ -258,7 +278,18 @@ export function useClearancePage(orgId: string | undefined) {
       toast.success(`Payment logged for ${logPaymentTarget.userName}`)
       setLogPaymentTarget(null)
       selection.clearSelection()
+    } catch (error) {
+      if (isAlreadySettledError(error)) {
+        toast.info("This payment has already been logged.")
+        setLogPaymentOpen(false)
+        setLogPaymentTarget(null)
+        selection.clearSelection()
+        baseHardRefresh()
+      } else if (isOfflinePaymentError(error)) {
+        toast.error((error as Error).message)
+      }
     } finally {
+      isLoggingPaymentRef.current = false
       setIsProcessing(false)
     }
   }

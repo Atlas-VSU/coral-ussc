@@ -169,7 +169,7 @@ export function LogManualPaymentDialog({
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={(nextOpen) => { if (!isProcessing) onOpenChange(nextOpen) }}>
       <DialogContent className="max-w-lg max-h-[85vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>Log Payment Manually — {target?.userName}</DialogTitle>
