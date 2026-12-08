@@ -37,11 +37,14 @@ export function useFines({ initialStatusFilter = "all", itemsPerPage = 9 }: UseF
     let isMounted = true;
     
     const fetchData = async () => {
-      const currUser = await getCurrentUserData() as unknown as Member;
-      if (!currUser?.id) return;
-
       setIsLoading(true);
       try {
+        const currUser = await getCurrentUserData() as unknown as Member;
+        if (!currUser?.orgId) {
+          console.warn("useFines: missing authenticated user or orgId");
+          return;
+        }
+
         // Fetch total count for the current filter
         const count = await getFinesCount(currUser.orgId!, filterStatus, search, selected);
         if (isMounted) setTotalCount(count);
@@ -81,10 +84,10 @@ export function useFines({ initialStatusFilter = "all", itemsPerPage = 9 }: UseF
           if (lastVisible) {
             cursorsRef.current[currentPage - 1] = lastVisible;
           }
-          setIsLoading(false);
         }
       } catch (err) {
         console.error("Error fetching fines:", err);
+      } finally {
         if (isMounted) setIsLoading(false);
       }
     };

@@ -6,7 +6,7 @@ import { PenLine } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { LoadingButton } from "@/components/ui/loading-button";
 import { FineItem, StudentFines } from "../types";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Label } from "@/components/ui/label";
 import { toast } from "sonner";
 import { useProofOfPaymentForm } from "../hooks/useProofOfPaymentForm";
@@ -15,9 +15,8 @@ import { PaymentType } from "@/constants/types";
 import { PaymentFormData } from "@/lib/validators";
 import { addOfflineFinesPayment } from "@/firebase/payment/create/paymentHistory";
 import PaymentReceiptDialog, { ReceiptData } from "@/components/organization/receipt/PaymentReceiptDialog";
-import { getProofOfPaymentById } from "@/firebase/payment/read/proofOfPayment";
-import { string } from "zod";
 import { useTermPeriod } from "../../term/hooks/useTermPeriod";
+import { isAlreadySettledError, isOfflinePaymentError } from "@/firebase/payment/balanceGuard";
 
 
 interface ManualPaymentDialogProps { 
@@ -34,6 +33,7 @@ export function ManualPaymentDialog({ open, onOpenChange, fines, fineItems, onSu
     const [manualPayMethod, setManualPayMethod] = useState<string>("cash");
     const [manualPayNotes, setManualPayNotes] = useState<string>("");
     const [isSubmitting, setIsSubmitting] = useState(false);
+    const isSubmittingRef = useRef(false);
 
     const [receiptOpen, setReceiptOpen] = useState(false);
     const [receiptData, setReceiptData] = useState<ReceiptData>();
@@ -51,45 +51,71 @@ export function ManualPaymentDialog({ open, onOpenChange, fines, fineItems, onSu
     );
 
     const handleManualPayment = async (data: PaymentFormData) => {
+        if (isSubmittingRef.current) return;
+        if (fines.balance <= 0) {
+            toast.info("This payment has already been logged.");
+            onSuccess?.();
+            onOpenChange(false);
+            return;
+        }
+        if (typeof navigator !== "undefined" && !navigator.onLine) {
+            toast.error("You appear to be offline. Please check your internet connection and try again.");
+            return;
+        }
+
+        isSubmittingRef.current = true;
         setIsSubmitting(true);
         try {
-            const proofId = await addOfflineFinesPayment(fines, PaymentType.FINES, manualPayMethod as any, data.referenceNumber, data.senderNumber, term!);
-            const proofData = await getProofOfPaymentById(proofId!);
+            const committed = await addOfflineFinesPayment(
+                fines,
+                PaymentType.FINES,
+                manualPayMethod as any,
+                data.referenceNumber,
+                data.senderNumber,
+                term!
+            );
             setReceiptData({
-                receiptId: proofData?.receiptCode!,
-                studentName: proofData?.userName!,
-                studentId: proofData?.studentId!,
-                items: proofData?.metadata.items!.map((item) => {
-                    return {
-                        refId: item.refId,
-                        name: item.title,
-                        amount: item.amount,
-                        type: item.paymentType as "fees" | "fines",
-                        parentFineId: item.parentFineId,
-                        academicYear: term!.AY,
-                        semester: term!.semester,
-                    };
-                })!,
-                total: proofData?.amount!,
-                date: proofData?.submittedAt?.toDate().toLocaleString() || "",
-                verifiedByName: proofData?.verifiedByName!,
-                paymentMethod: proofData?.paymentMethod!,
+                receiptId: committed.receiptCode,
+                studentName: committed.userName,
+                studentId: committed.studentId,
+                items: committed.items.map((item) => ({
+                    refId: item.refId,
+                    name: item.title,
+                    amount: item.amount,
+                    type: item.paymentType as "fees" | "fines",
+                    parentFineId: item.parentFineId,
+                    academicYear: term!.AY,
+                    semester: term!.semester,
+                })),
+                total: committed.amount,
+                date: committed.submittedAt?.toDate().toLocaleString() || new Date().toLocaleString(),
+                verifiedByName: committed.verifiedByName,
+                paymentMethod: committed.paymentMethod,
                 AY: term!.AY,
                 semester: term!.semester,
             });
             setReceiptOpen(true);
             toast.success("A payment was logged successfully.");
         } catch (error) {
-        toast.error("Failed to log payment. Please try again.");
+            if (isAlreadySettledError(error)) {
+                toast.info("This payment has already been logged.");
+                onSuccess?.();
+                onOpenChange(false);
+            } else if (isOfflinePaymentError(error)) {
+                toast.error((error as Error).message);
+            } else {
+                toast.error("Failed to log payment. Please try again.");
+            }
         } finally {
-        setIsSubmitting(false);
+            isSubmittingRef.current = false;
+            setIsSubmitting(false);
         }
     };
 
     
         return (
             <div>
-                <Dialog open={open} onOpenChange={onOpenChange }>
+                <Dialog open={open} onOpenChange={(nextOpen) => { if (!isSubmittingRef.current) onOpenChange(nextOpen); }}>
                 <DialogContent className="max-w-md">
                 <DialogHeader>
                     <DialogTitle>Log Manual Payment</DialogTitle>
@@ -208,11 +234,12 @@ export function ManualPaymentDialog({ open, onOpenChange, fines, fineItems, onSu
                         />
                         </div>
                         <DialogFooter>
-                        <Button type="button" variant="outline" onClick={() => { onOpenChange(false) }}>Cancel</Button>
+                        <Button type="button" variant="outline" disabled={isSubmitting} onClick={() => { onOpenChange(false) }}>Cancel</Button>
                         <LoadingButton 
                             type="submit" 
                             variant="success" 
                             className="gap-1.5" 
+                            disabled={fines.balance <= 0}
                             isLoading={isSubmitting}
                             loadingText="Processing..."
                         >

@@ -15,6 +15,7 @@ import { ManualPaymentDialog } from "./ManualPaymentDialog";
 import { PaymentReviewDialog } from "@/components/organization/receipt/PaymentReviewDialog";
 import { useFineItems } from "../hooks/useFineItems";
 import { usePaymentApproval } from "../../payments/hooks/usePaymentApproval";
+import { isAlreadySettledError, isOfflinePaymentError } from "@/firebase/payment/balanceGuard";
 import PaymentReceiptDialog, { ReceiptData } from "../../../../components/organization/receipt/PaymentReceiptDialog";
 import { toast } from "sonner";
 import { FineBreakdownSkeleton } from "@/features/organization/fines/components/FineBreakdownSkeleton";
@@ -144,14 +145,23 @@ export function FineBreakdownDialog({ open, onOpenChange, fines, onSuccess }: Fi
     const handleApprovalSucceed = async (payment: ProofOfPayment) => {
         try {
             const result = await _approvePayment(payment);
-            const receipt = result?.receipt as ReceiptData;
+            if (!result) return;
+            const receipt = result.receipt as ReceiptData;
             setReceiptData(receipt);
             setPaymentOpen(false);
             setReceiptOpen(true);
             toast.success("A payment was logged successfully.");
         } catch (error) { 
-            console.error("Payment approval failed:", error);
-            toast.error("Failed to approve payment. Please try again or contact the developer.");
+            if (isAlreadySettledError(error)) {
+                toast.info("This payment has already been logged.");
+                setPaymentOpen(false);
+                handlePaymentSucceed();
+            } else if (isOfflinePaymentError(error)) {
+                toast.error((error as Error).message);
+            } else {
+                console.error("Payment approval failed:", error);
+                toast.error("Failed to approve payment. Please try again or contact the developer.");
+            }
         }
     }
 
