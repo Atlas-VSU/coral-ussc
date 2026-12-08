@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { LoadingButton } from "@/components/ui/loading-button";
@@ -34,6 +34,7 @@ export function ManualPaymentDialog({
   const [manualPayMethod, setManualPayMethod] = useState<string>("cash");
   const [manualPayNotes, setManualPayNotes] = useState<string>("");
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const isSubmittingRef = useRef(false);
   const form = useProofOfPaymentForm({
     defaultValues: {
       userName: student?.student ? `${student.student.firstName} ${student.student.lastName}` : "",
@@ -51,6 +52,12 @@ export function ManualPaymentDialog({
   if (!student) return null;
 
   const handleManualPayment = async (data: PaymentFormData) => {
+    if (isSubmittingRef.current) return;
+    if (typeof navigator !== "undefined" && !navigator.onLine) {
+      toast.error("You appear to be offline. Please check your internet connection and try again.");
+      return;
+    }
+    isSubmittingRef.current = true;
     setIsSubmitting(true);
     try {
       await onSuccess(student.id, fee.amount.toString(), manualPayMethod as any, data.referenceNumber, data.senderNumber);
@@ -59,13 +66,14 @@ export function ManualPaymentDialog({
     } catch (error) {
        console.error(error);
     } finally {
+      isSubmittingRef.current = false;
       setIsSubmitting(false);
       onOpenChange(false);
     }
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={(nextOpen) => { if (!isSubmittingRef.current) onOpenChange(nextOpen); }}>
       <DialogContent className="max-w-md ">
         <DialogHeader>
           <DialogTitle>Log Manual Payment</DialogTitle>
@@ -189,7 +197,7 @@ export function ManualPaymentDialog({
               </div>
 
               <DialogFooter>
-                <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
+                <Button type="button" variant="outline" disabled={isSubmitting} onClick={() => onOpenChange(false)}>
                   Cancel
                 </Button>
                 <LoadingButton 

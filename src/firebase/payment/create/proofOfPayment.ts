@@ -1,22 +1,26 @@
-import { PaymentStatus } from "@/constants/status";
+import { FineStatus, PaymentStatus } from "@/constants/status";
 import { getFineByStudentId} from "@/firebase/fines/read/fines";
 import { db } from "@/firebase/firebase.config";
 import { PaymentFormData } from "@/lib/validators";
-import { addDoc, collection, doc, getDoc, Timestamp, updateDoc } from "firebase/firestore";
+import { addDoc, collection, doc, runTransaction, Timestamp } from "firebase/firestore";
 
 
 import { generateReceiptId } from "@/features/organization/payments/utils";
 import { getFeeByStudentId } from "@/firebase/fees";
 import { getCurrentUserData } from "@/firebase/users";
 import { Member } from "@/features/organization/members/types";
-import { createFinesPaymentHistory } from "./paymentHistory";
 import { FineItem, StudentFines } from "@/features/organization/fines/types";
 import { BlockingItem } from "@/features/organization/clearance/types";
 import { updateFeeStats, updateFineStats } from "@/firebase/stats/update/updateStats";
 import { getActiveTerm } from "@/firebase/term";
 import { Term } from "@/constants/types";
-import { recalculateClearanceStatus } from "@/firebase/clearance";
+import { buildClearanceId, recalculateClearanceStatus } from "@/firebase/clearance";
 import { getOrgById } from "@/firebase/organization";
+import {
+  assertOnline,
+  computeSettledBalance,
+  PaymentAlreadySettledError,
+} from "@/firebase/payment/balanceGuard";
 
 export const createOnlineProofOfPayment = async (
     payment: PaymentFormData, type: string ) => {
@@ -234,6 +238,22 @@ export const createOfflineFinesProofOfPayment = async (
     }
 }
 
+export interface BulkOfflinePaymentResult {
+  proofId: string;
+  verifierName: string;
+  settledTotal: number;
+  settledRefIds: string[];
+  settledItems: Array<{
+    refId: string;
+    title: string;
+    amount: number;
+    paymentType: string;
+    parentFineId: string;
+    academicYear: string;
+    semester: string;
+  }>;
+}
+
 export const createBulkOfflineProofOfPayment = async (
   payment: PaymentFormData,
   receipt: string,
@@ -242,72 +262,293 @@ export const createBulkOfflineProofOfPayment = async (
   date?: Timestamp,
   feeItemKeys?: string[],
   term?: Term
-) => {
+): Promise<BulkOfflinePaymentResult> => {
+  assertOnline();
   const currentUser = await getCurrentUserData() as unknown as Member;
-  const verifierName = `${currentUser.firstName} ${currentUser.lastName}`;
-  const paymentData = {
-    ...payment,
-    orgId: currentUser.orgId!,
-    userId: userId,
-    paymentType: payment.type,
-    status: PaymentStatus.VERIFIED,
-    submittedAt: Timestamp.now(),
-    academicYear: term!.AY,
-    semester: term!.semester,
-    metadata: {},
-    verifiedBy: currentUser.id!,
-    verifiedByName: verifierName,
-    verifiedAt: date? date : Timestamp.now(),
-    receiptCode: receipt,
-    isArchived: false,
-    updatedAt: Timestamp.now(),
-  }
-  const ref = collection(db, "proofOfPayments");
-  const docRef = await addDoc(ref, paymentData);
-  const items = [];
-  for (const due of dues.filter(d => d.status === "unpaid")) {
-    await createFinesPaymentHistory(payment, due.parentFineId?due.parentFineId:due.referenceId, docRef.id, userId, due, term);
-    items.push({
-      refId: due.referenceId,
-      title: due.title,
-      amount: due.balance,
-      paymentType: due.type,
-      parentFineId: due.type === "fines" ? due.parentFineId : "",
-      academicYear: term!.AY,
-      semester: term!.semester,
-    })
-    
-    // If it's a fee, we should try to get the actual academic year and semester if possible
-    if (due.type === "fees") {
-       const feeDoc = await getDoc(doc(db, "fees", due.referenceId));
-       if (feeDoc.exists()) {
-         const feeData = feeDoc.data();
-         const lastItem = items[items.length - 1];
-         lastItem.academicYear = feeData.academicYear;
-         lastItem.semester = feeData.semester;
-       }
-    }
-
-    if (due.type === "fines") { 
-        await updateFineStats(`${term!.AY}-${term!.semester}-${currentUser.orgId}`, 0, due.balance);
-    }
-    if (due.type === "fees") {
-        await updateFeeStats(`${term!.AY}-${term!.semester}-${currentUser.orgId}`, 0, due.balance);
-    }
+  const activeTerm = term || await getActiveTerm();
+  if (!activeTerm) {
+    throw new Error("Active term not found.");
   }
 
-  await recalculateClearanceStatus(userId, term);
+  const verifierId = currentUser.id || (currentUser as any).uid || "";
+  const verifierName = `${currentUser.firstName || ""} ${currentUser.lastName || ""}`.trim();
+  const clearanceId = buildClearanceId(userId, currentUser.orgId, currentUser.accessLevel as number, activeTerm);
+  const clearanceRef = doc(db, "clearanceStatus", clearanceId);
+  const proofRef = doc(collection(db, "proofOfPayments"));
 
-  await updateDoc(doc(db, "proofOfPayments", docRef.id), {
-      metadata: {
-        items: items,
-      },
-      itemKeys: feeItemKeys,
-    } )
+  // Deduplicate selected dues by referenceId
+  const uniqueUnpaidDues = Array.from(
+    new Map(
+      dues.filter((d) => d.status === "unpaid").map((d) => [d.referenceId, d])
+    ).values()
+  );
 
-    const orgId = currentUser.id || '';
-    // cacheService.invalidate(CACHE_KEYS.feesForOrg(orgId));
-    // cacheService.invalidate(CACHE_KEYS.feesUnpaid(orgId));
-    // cacheService.invalidate(CACHE_KEYS.clearanceAll(orgId));
-    
-}
+  if (uniqueUnpaidDues.length === 0) {
+    throw new PaymentAlreadySettledError();
+  }
+
+  const feeDues = uniqueUnpaidDues.filter((d) => d.type === "fees");
+  const fineDues = uniqueUnpaidDues.filter((d) => d.type === "fines");
+
+  const fineDuesByParent = new Map<string, BlockingItem[]>();
+  for (const due of fineDues) {
+    const parentId = due.parentFineId || due.referenceId;
+    const list = fineDuesByParent.get(parentId) || [];
+    list.push(due);
+    fineDuesByParent.set(parentId, list);
+  }
+
+  const committed = await runTransaction(db, async (transaction) => {
+    // 1. ALL READS FIRST
+    const clearanceSnap = await transaction.get(clearanceRef);
+
+    const feeReads = await Promise.all(
+      feeDues.map(async (due) => {
+        const feeRef = doc(db, "fees", due.referenceId);
+        const snap = await transaction.get(feeRef);
+        return { due, feeRef, snap };
+      })
+    );
+
+    const fineGroupReads = await Promise.all(
+      Array.from(fineDuesByParent.entries()).map(async ([parentFineId, groupDues]) => {
+        const fineRef = doc(db, "fines", parentFineId);
+        const fineSnap = await transaction.get(fineRef);
+        const itemReads = await Promise.all(
+          groupDues.map(async (due) => {
+            const itemRef = doc(db, "fines", parentFineId, "fineItems", due.referenceId);
+            const itemSnap = await transaction.get(itemRef);
+            return { due, itemRef, itemSnap };
+          })
+        );
+        return { parentFineId, fineRef, fineSnap, itemReads };
+      })
+    );
+
+    // 2. VALIDATE FRESH STATE & STAGE WRITES
+    const now = Timestamp.now();
+    const settledItems: BulkOfflinePaymentResult["settledItems"] = [];
+    const settledRefIds: string[] = [];
+    const clearanceUpdates: Record<string, unknown> = {};
+    const feeUpdates: Array<{ ref: ReturnType<typeof doc>; data: Record<string, unknown> }> = [];
+    const fineUpdates: Array<{ ref: ReturnType<typeof doc>; data: Record<string, unknown> }> = [];
+    const fineItemUpdates: Array<{ ref: ReturnType<typeof doc>; data: Record<string, unknown> }> = [];
+    const historyWrites: Array<{ ref: ReturnType<typeof doc>; data: Record<string, unknown> }> = [];
+
+    let settledFeeTotal = 0;
+    let settledFineTotal = 0;
+
+    for (const { due, feeRef, snap } of feeReads) {
+      if (!snap.exists()) continue;
+      const feeData = snap.data();
+      if (feeData.status === "paid") continue;
+
+      const feeTotal = Number(feeData.amount) || 0;
+      const currentPaid = Number(feeData.paidAmount) || 0;
+      const settlement = computeSettledBalance(feeTotal, currentPaid, due.balance);
+      if (settlement.alreadySettled || settlement.appliedAmount <= 0) continue;
+
+      const newStatus = settlement.newBalance <= 0 ? "paid" : "partial";
+      feeUpdates.push({
+        ref: feeRef,
+        data: {
+          paidAmount: settlement.newPaidAmount,
+          balance: settlement.newBalance,
+          status: newStatus,
+          updatedAt: now,
+        },
+      });
+
+      const historyRef = doc(collection(db, "fees", due.referenceId, "paymentHistory"));
+      historyWrites.push({
+        ref: historyRef,
+        data: {
+          paymentNumber: Date.now(),
+          amount: settlement.appliedAmount,
+          paymentMethod: payment.paymentMethod,
+          paymentProofId: proofRef.id,
+          paymentType: payment.type!,
+          gcashReference: payment.referenceNumber || null,
+          status: PaymentStatus.VERIFIED,
+          paidAt: now,
+          verifiedBy: verifierId,
+          verifiedByName: verifierName,
+          verifiedAt: date ? date : now,
+          rejectionReason: null,
+          notes: payment.notes || `Offline payment of ${settlement.appliedAmount} recorded for fees`,
+          metadata: {},
+          createdAt: now,
+        },
+      });
+
+      clearanceUpdates[`blockingItems.${due.referenceId}.balance`] = settlement.newBalance;
+      clearanceUpdates[`blockingItems.${due.referenceId}.status`] = settlement.newBalance <= 0 ? "paid" : "unpaid";
+      clearanceUpdates[`blockingItems.${due.referenceId}.pendingReview`] = false;
+
+      settledFeeTotal += settlement.appliedAmount;
+      settledRefIds.push(due.referenceId);
+      settledItems.push({
+        refId: due.referenceId,
+        title: due.title,
+        amount: settlement.appliedAmount,
+        paymentType: "fees",
+        parentFineId: "",
+        academicYear: feeData.academicYear || activeTerm.AY,
+        semester: feeData.semester || activeTerm.semester,
+      });
+    }
+
+    for (const { parentFineId, fineRef, fineSnap, itemReads } of fineGroupReads) {
+      if (!fineSnap.exists()) continue;
+      const fineData = fineSnap.data();
+      if (fineData.status === FineStatus.PAID) continue;
+
+      const unpaidItems = itemReads.filter(
+        ({ itemSnap }) => itemSnap.exists() && !itemSnap.data().isPaid && !itemSnap.data().isWaived
+      );
+      if (unpaidItems.length === 0) continue;
+
+      const accumulatedAmount = Number(fineData.accumulatedAmount) || 0;
+      const waivedAmount = Number(fineData.waivedAmount) || 0;
+      const currentPaid = Number(fineData.paidAmount) || 0;
+      const collectibleTotal = Math.max(0, accumulatedAmount - waivedAmount);
+
+      const requestedGroupAmount = unpaidItems.reduce(
+        (sum, { due, itemSnap }) => sum + (Number(itemSnap.data()?.amount ?? due.balance) || 0),
+        0
+      );
+      const settlement = computeSettledBalance(collectibleTotal, currentPaid, requestedGroupAmount);
+      if (settlement.alreadySettled || settlement.appliedAmount <= 0) continue;
+
+      const newStatus = settlement.newBalance <= 0 ? FineStatus.PAID : FineStatus.PARTIAL;
+      fineUpdates.push({
+        ref: fineRef,
+        data: {
+          paidAmount: settlement.newPaidAmount,
+          balance: settlement.newBalance,
+          status: newStatus,
+          "metadata.updatedAt": now,
+        },
+      });
+
+      const historyRef = doc(collection(db, "fines", parentFineId, "paymentHistory"));
+      historyWrites.push({
+        ref: historyRef,
+        data: {
+          paymentNumber: Date.now(),
+          amount: settlement.appliedAmount,
+          paymentMethod: payment.paymentMethod,
+          paymentProofId: proofRef.id,
+          paymentType: payment.type!,
+          gcashReference: payment.referenceNumber || null,
+          status: PaymentStatus.VERIFIED,
+          paidAt: now,
+          verifiedBy: verifierId,
+          verifiedByName: verifierName,
+          verifiedAt: date ? date : now,
+          rejectionReason: null,
+          notes: payment.notes || `Offline payment of ${settlement.appliedAmount} recorded for fines`,
+          metadata: {},
+          createdAt: now,
+        },
+      });
+
+      for (const { due, itemRef, itemSnap } of unpaidItems) {
+        const itemAmount = Number(itemSnap.data()?.amount ?? due.balance) || 0;
+        fineItemUpdates.push({
+          ref: itemRef,
+          data: { isPaid: true, isPending: false },
+        });
+        clearanceUpdates[`blockingItems.${due.referenceId}.balance`] = 0;
+        clearanceUpdates[`blockingItems.${due.referenceId}.status`] = "paid";
+        clearanceUpdates[`blockingItems.${due.referenceId}.pendingReview`] = false;
+        settledRefIds.push(due.referenceId);
+        settledItems.push({
+          refId: due.referenceId,
+          title: due.title,
+          amount: itemAmount,
+          paymentType: "fines",
+          parentFineId,
+          academicYear: activeTerm.AY,
+          semester: activeTerm.semester,
+        });
+      }
+
+      settledFineTotal += settlement.appliedAmount;
+    }
+
+    if (settledItems.length === 0) {
+      throw new PaymentAlreadySettledError();
+    }
+
+    const settledTotal = settledFeeTotal + settledFineTotal;
+
+    // 3. ATOMIC WRITES
+    transaction.set(proofRef, {
+      ...payment,
+      amount: settledTotal,
+      orgId: currentUser.orgId!,
+      userId,
+      paymentType: payment.type,
+      status: PaymentStatus.VERIFIED,
+      submittedAt: now,
+      academicYear: activeTerm.AY,
+      semester: activeTerm.semester,
+      metadata: { items: settledItems },
+      itemKeys: feeItemKeys ?? [],
+      verifiedBy: verifierId,
+      verifiedByName: verifierName,
+      verifiedAt: date ? date : now,
+      receiptCode: receipt,
+      isArchived: false,
+      updatedAt: now,
+    });
+
+    for (const h of historyWrites) {
+      transaction.set(h.ref, h.data);
+    }
+    for (const u of feeUpdates) {
+      transaction.update(u.ref, u.data);
+    }
+    for (const u of fineUpdates) {
+      transaction.update(u.ref, u.data);
+    }
+    for (const u of fineItemUpdates) {
+      transaction.update(u.ref, u.data);
+    }
+    if (clearanceSnap.exists() && Object.keys(clearanceUpdates).length > 0) {
+      transaction.update(clearanceRef, clearanceUpdates);
+    }
+
+    return {
+      proofId: proofRef.id,
+      verifierName,
+      settledTotal,
+      settledFeeTotal,
+      settledFineTotal,
+      settledRefIds,
+      settledItems,
+    };
+  });
+
+  // Post-commit stats & clearance sync (isolated so a network blip does not cause retry)
+  try {
+    if (committed.settledFineTotal > 0) {
+      await updateFineStats(`${activeTerm.AY}-${activeTerm.semester}-${currentUser.orgId}`, 0, committed.settledFineTotal);
+    }
+    if (committed.settledFeeTotal > 0) {
+      await updateFeeStats(`${activeTerm.AY}-${activeTerm.semester}-${currentUser.orgId}`, 0, committed.settledFeeTotal);
+    }
+    await recalculateClearanceStatus(userId, activeTerm);
+  } catch (postError) {
+    console.error("Bulk payment committed, but post-commit stats/clearance sync failed:", postError);
+  }
+
+  return {
+    proofId: committed.proofId,
+    verifierName: committed.verifierName,
+    settledTotal: committed.settledTotal,
+    settledRefIds: committed.settledRefIds,
+    settledItems: committed.settledItems,
+  };
+};

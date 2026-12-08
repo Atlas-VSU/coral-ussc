@@ -18,6 +18,7 @@ import { getActiveTerm } from "@/firebase/term"
 import { useTermPeriod } from "../../term/hooks/useTermPeriod"
 import { getOrgById } from "@/firebase/organization"
 import { useAuth } from "@/hooks/useAuth"
+import { assertOnline, isAlreadySettledError, isOfflinePaymentError } from "@/firebase/payment/balanceGuard"
 
 
 export const usePaymentApproval = () => {
@@ -25,6 +26,7 @@ export const usePaymentApproval = () => {
     const user = useAuth();
     const _approvePayment = async (payment: ProofOfPayment) => {
         try {
+            assertOnline();
             const proofTerm =
                 payment.academicYear && payment.semester
                     ? { AY: payment.academicYear, semester: payment.semester }
@@ -41,7 +43,8 @@ export const usePaymentApproval = () => {
                 throw new Error("Organization not found");
             }
             const receipt = generateReceiptId(org.shortName);
-            verifyPaymentProof(payment, verifier, receipt);
+            // Transactionally claim this proof as VERIFIED first so duplicate approvals abort immediately
+            await verifyPaymentProof(payment, verifier, receipt);
             if (payment.metadata.items?.length) {
 
                 const items = payment.metadata.items;
@@ -91,6 +94,9 @@ export const usePaymentApproval = () => {
                 }
             }
         } catch (error) {
+            if (isAlreadySettledError(error) || isOfflinePaymentError(error)) {
+                throw error;
+            }
             console.error("Failed payment approval.", error)
             toast.error("Failed payment approval, please contact the developer")
             
@@ -173,6 +179,9 @@ export const usePaymentApproval = () => {
             await updateFineStats(`${term!.AY}-${term!.semester}-${fines.orgId}`, 0, 0, item.amount);
                 
         } catch (error) {
+            if (isAlreadySettledError(error) || isOfflinePaymentError(error)) {
+                throw error;
+            }
             console.error("Failed payment approval.", error)
             toast.error("Failed payment approval, please contact the developer")
             

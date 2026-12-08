@@ -6,13 +6,17 @@ import z from "zod";
 import { Fee, FeeItem, FeeWithPaymentHistory, PaymentLog } from "@/features/organization/fees/types";
 import { getAllMembersOfAnOrg} from "./members";
 import { getCurrentUserCount, getCurrentUserData } from "./users";
-import { PaymentStatus } from "@/constants/status";
+import { FineStatus, PaymentStatus } from "@/constants/status";
 import { PaymentType, Term } from "@/constants/types";
 import { buildClearanceId, recalculateClearanceStatus } from "./clearance";
-import { recalculateFines } from "./fines/update/recalculate";
 import { cacheService, CACHE_KEYS, CACHE_DURATIONS } from "@/services/cacheService";
 import { updateFeeStats, updateFineStats } from "./stats/update/updateStats";
 import { getActiveTerm } from "./term";
+import {
+    assertOnline,
+    computeSettledBalance,
+    PaymentAlreadySettledError,
+} from "./payment/balanceGuard";
 
 
 export const checkFeeTitleExist = async (title: string, academicYear: string, semester: string) => {
@@ -919,123 +923,245 @@ export const recordBulkManualPaymentAndUpdateClearance = async (
     term?: Term
 ) => {
     try {
+        assertOnline();
         if (isNaN(totalAmount) || totalAmount <= 0) {
             throw new Error("Invalid total payment amount");
         }
 
         const studentDataDoc = await getDoc(doc(db, "users", studentId));
         const studentData = studentDataDoc.data();
-        const currentUser = await getCurrentUserData() as unknown as Member; // Assuming this is available in your scope
+        const currentUser = await getCurrentUserData() as unknown as Member;
 
-        // Create references for the single unified logs
         const paymentProofRef = doc(collection(db, "proofOfPayments"));
-        
-        // Note: Since this covers multiple fees/fines, creating a root-level payment history 
-        // makes more sense than putting it inside a single fee's subcollection.
         const id = buildClearanceId(studentId, currentUser.orgId, currentUser.accessLevel as number, term!);
         const clearanceRef = doc(db, 'clearanceStatus', id);
 
-        await runTransaction(db, async (transaction) => {
+        const committed = await runTransaction(db, async (transaction) => {
             // ==========================================
             // 1. ALL READS (Must happen before writes)
             // ==========================================
-            const itemDocsToUpdate = [];
-            const logsToUpdate = []; // Array to stage log updates for Phase 2
-            const logsToWrite = []; // Array to stage writes for Phase 2
-            const finesIdsToExclude = items.filter(i => i.paymentType === PaymentType.FINES && i.parentFineId).map(i => i.refId) || [];
+            const clearanceSnap = await transaction.get(clearanceRef);
 
-            let fineParentId = "";
-            let totalFinesPaid = 0;
-            let finesLogged = false;
+            const feeItemsInput = items.filter((i) => !i.parentFineId);
+            const fineItemsInput = items.filter((i) => Boolean(i.parentFineId));
 
-            for (const item of items) {
-                // Determine which collection to pull from based on the item type
-                const collectionName = item.paymentType === PaymentType.FEES ? "fees" : "fines"; 
-                let itemRef;
-                let bulkPaymentHistoryRef;
+            const uniqueParentFineIds = Array.from(
+                new Set(fineItemsInput.map((i) => i.parentFineId!))
+            );
 
-                if (item.parentFineId) {
-                    fineParentId = item.parentFineId;
-                    itemRef = doc(db, "fines", item.parentFineId, "fineItems", item.refId);
-                    
-                    logsToUpdate.push({
-                        ref: itemRef,
-                        data: {isPaid: true}
-                    });
+            const parentFineSnaps = new Map<string, { ref: ReturnType<typeof doc>; snap: Awaited<ReturnType<typeof transaction.get>> }>();
+            for (const pId of uniqueParentFineIds) {
+                const pRef = doc(db, "fines", pId);
+                const pSnap = await transaction.get(pRef);
+                parentFineSnaps.set(pId, { ref: pRef, snap: pSnap });
+            }
 
-                    totalFinesPaid += item.amount;
+            const feeReads = await Promise.all(
+                feeItemsInput.map(async (item) => {
+                    const itemRef = doc(db, "fees", item.refId);
+                    const itemDoc = await transaction.get(itemRef);
+                    return { item, itemRef, itemDoc };
+                })
+            );
 
-                    if (!finesLogged) {
-                        bulkPaymentHistoryRef = doc(collection(db, "fines", item.parentFineId, "paymentHistory"));
-                        finesLogged = true; // Ensure we only log once for the fine, even if multiple items are paid
-                    }
-                } else {
-                    itemRef = doc(db, "fees", item.refId);
-                    bulkPaymentHistoryRef = doc(collection(db, "fees", item.refId, "paymentHistory"));
-                }
+            const fineItemReads = await Promise.all(
+                fineItemsInput.map(async (item) => {
+                    const itemRef = doc(db, "fines", item.parentFineId!, "fineItems", item.refId);
+                    const itemDoc = await transaction.get(itemRef);
+                    return { item, itemRef, itemDoc };
+                })
+            );
 
-                // Execute the READ
-                const itemDoc = await transaction.get(itemRef);
-                
-                if (!itemDoc.exists()) {
-                    throw new Error(`Document with ID ${item.refId} does not exist in ${collectionName}.`);
-                }
+            // ==========================================
+            // 2. VALIDATE FRESH STATE & STAGE WRITES
+            // ==========================================
+            const now = Timestamp.now();
+            const settledMetadataItems: Array<{
+                refId: string;
+                title: string;
+                amount: number;
+                paymentType: string;
+                parentFineId: string;
+                academicYear: string;
+                semester: string;
+            }> = [];
+            const settledItemKeys: string[] = [];
+            const clearanceUpdates: Record<string, unknown> = {};
+            const logsToWrite: Array<{ ref: ReturnType<typeof doc>; data: Record<string, unknown> }> = [];
+            const docUpdates: Array<{ ref: ReturnType<typeof doc>; data: Record<string, unknown> }> = [];
 
-                // Stage the read data
-                itemDocsToUpdate.push({
+            let settledFeesTotal = 0;
+            let settledFinesTotal = 0;
+
+            for (const { item, itemRef, itemDoc } of feeReads) {
+                if (!itemDoc.exists()) continue;
+                const data = itemDoc.data();
+                if (data.status === "paid") continue;
+
+                const settlement = computeSettledBalance(
+                    Number(data.amount) || 0,
+                    Number(data.paidAmount) || 0,
+                    item.amount
+                );
+                if (settlement.alreadySettled || settlement.appliedAmount <= 0) continue;
+
+                const newStatus: "pending" | "partial" | "paid" =
+                    settlement.newBalance <= 0 ? "paid" : "partial";
+
+                docUpdates.push({
                     ref: itemRef,
-                    title: item.title,
-                    data: itemDoc.data(),
-                    paymentAmount: item.amount,
-                    refId: item.refId,
-                    academicYear: item.paymentType === PaymentType.FEES ? itemDoc.data()?.academicYear : term!.AY,
-                    semester: item.paymentType === PaymentType.FEES ? itemDoc.data()?.semester : term!.semester,
+                    data: {
+                        paidAmount: settlement.newPaidAmount,
+                        balance: settlement.newBalance,
+                        status: newStatus,
+                    },
                 });
-                if (bulkPaymentHistoryRef) {
-                    // Stage the log data for the WRITE phase
-                    const newLog = {
-                        id: bulkPaymentHistoryRef.id,
+
+                clearanceUpdates[`blockingItems.${item.refId}.balance`] = settlement.newBalance;
+                clearanceUpdates[`blockingItems.${item.refId}.status`] = settlement.newBalance <= 0 ? "paid" : "unpaid";
+                clearanceUpdates[`blockingItems.${item.refId}.pendingReview`] = false;
+
+                settledFeesTotal += settlement.appliedAmount;
+                settledItemKeys.push(data.feeItemId ?? item.refId);
+                const metaItem = {
+                    refId: item.refId,
+                    title: item.title,
+                    amount: settlement.appliedAmount,
+                    paymentType: PaymentType.FEES,
+                    parentFineId: "",
+                    academicYear: data.academicYear || term!.AY,
+                    semester: data.semester || term!.semester,
+                };
+                settledMetadataItems.push(metaItem);
+
+                const feeLogRef = doc(collection(db, "fees", item.refId, "paymentHistory"));
+                logsToWrite.push({
+                    ref: feeLogRef,
+                    data: {
+                        id: feeLogRef.id,
                         paymentNumber: Date.now(),
-                        amount: totalAmount,
+                        amount: settlement.appliedAmount,
                         paymentMethod: method,
                         paymentProofId: paymentProofRef.id,
                         gcashReference: method === "gcash" && ref ? ref : null,
                         status: PaymentStatus.VERIFIED,
-                        paidAt: Timestamp.now(),
+                        paidAt: now,
                         verifiedBy: adminId,
                         verifiedByName: adminName,
-                        verifiedAt: Timestamp.now(),
+                        verifiedAt: now,
                         rejectionReason: null,
-                        notes: `Manual payment recorded from clearance page. Items: ${items.map(i => i.refId).join(', ')}`,
+                        notes: `Manual payment recorded from clearance page. Item: ${item.refId}`,
                         paymentType: overallPaymentType,
-                        metadata: { items: itemDocsToUpdate.map(i => ({
-                            refId: i.refId,
-                            title: i.title,
-                            amount: i.paymentAmount,
-                            paymentType: i.data.paymentType || (item.paymentType), // Fallback
-                            parentFineId: i.data.parentFineId || "",
-                            academicYear: i.academicYear,
-                            semester: i.semester
-                        })) },
-                        itemKeys: itemDocsToUpdate.map(i => i.data.feeItemId ?? i.refId), // fallback to refId
-                        createdAt: Timestamp.now(),
-                    };
+                        metadata: { items: [metaItem] },
+                        itemKeys: [data.feeItemId ?? item.refId],
+                        createdAt: now,
+                    },
+                });
+            }
 
-                    logsToWrite.push({
-                        ref: bulkPaymentHistoryRef,
-                        data: newLog
+            // Group unpaid fine items by parent fine so each parent fine is updated once atomically
+            for (const [pId, { ref: pRef, snap: pSnap }] of parentFineSnaps.entries()) {
+                if (!pSnap.exists()) continue;
+                const pData = pSnap.data() as Record<string, any>;
+                if (pData.status === FineStatus.PAID) continue;
+
+                const groupReads = fineItemReads.filter(
+                    ({ item, itemDoc }) =>
+                        item.parentFineId === pId &&
+                        itemDoc.exists() &&
+                        !itemDoc.data().isPaid &&
+                        !itemDoc.data().isWaived
+                );
+                if (groupReads.length === 0) continue;
+
+                const requestedGroupAmount = groupReads.reduce(
+                    (sum, { item, itemDoc }) => sum + (Number(itemDoc.data()?.amount ?? item.amount) || 0),
+                    0
+                );
+                const collectibleTotal = Math.max(
+                    0,
+                    (Number(pData.accumulatedAmount) || 0) - (Number(pData.waivedAmount) || 0)
+                );
+                const settlement = computeSettledBalance(
+                    collectibleTotal,
+                    Number(pData.paidAmount) || 0,
+                    requestedGroupAmount
+                );
+                if (settlement.alreadySettled || settlement.appliedAmount <= 0) continue;
+
+                const newFineStatus = settlement.newBalance <= 0 ? FineStatus.PAID : FineStatus.PARTIAL;
+                docUpdates.push({
+                    ref: pRef,
+                    data: {
+                        paidAmount: settlement.newPaidAmount,
+                        balance: settlement.newBalance,
+                        status: newFineStatus,
+                        "metadata.updatedAt": now,
+                    },
+                });
+
+                const groupMetaItems = [];
+                for (const { item, itemRef, itemDoc } of groupReads) {
+                    const itemAmount = Number(itemDoc.data()?.amount ?? item.amount) || 0;
+                    docUpdates.push({
+                        ref: itemRef,
+                        data: { isPaid: true, isPending: false },
                     });
+                    clearanceUpdates[`blockingItems.${item.refId}.balance`] = 0;
+                    clearanceUpdates[`blockingItems.${item.refId}.status`] = "paid";
+                    clearanceUpdates[`blockingItems.${item.refId}.pendingReview`] = false;
+                    settledItemKeys.push(item.refId);
+                    const metaItem = {
+                        refId: item.refId,
+                        title: item.title,
+                        amount: itemAmount,
+                        paymentType: PaymentType.FINES,
+                        parentFineId: pId,
+                        academicYear: term!.AY,
+                        semester: term!.semester,
+                    };
+                    groupMetaItems.push(metaItem);
+                    settledMetadataItems.push(metaItem);
                 }
+
+                settledFinesTotal += settlement.appliedAmount;
+                const fineLogRef = doc(collection(db, "fines", pId, "paymentHistory"));
+                logsToWrite.push({
+                    ref: fineLogRef,
+                    data: {
+                        id: fineLogRef.id,
+                        paymentNumber: Date.now(),
+                        amount: settlement.appliedAmount,
+                        paymentMethod: method,
+                        paymentProofId: paymentProofRef.id,
+                        gcashReference: method === "gcash" && ref ? ref : null,
+                        status: PaymentStatus.VERIFIED,
+                        paidAt: now,
+                        verifiedBy: adminId,
+                        verifiedByName: adminName,
+                        verifiedAt: now,
+                        rejectionReason: null,
+                        notes: `Manual payment recorded from clearance page. Items: ${groupReads.map((g) => g.item.refId).join(", ")}`,
+                        paymentType: overallPaymentType,
+                        metadata: { items: groupMetaItems },
+                        itemKeys: groupReads.map((g) => g.item.refId),
+                        createdAt: now,
+                    },
+                });
             }
 
-            for(const log of logsToUpdate){
-                transaction.update(log.ref, log.data);
+            if (settledMetadataItems.length === 0) {
+                throw new PaymentAlreadySettledError();
             }
-            // Write all the logs
+
+            const settledTotal = settledFeesTotal + settledFinesTotal;
+
+            // ==========================================
+            // 3. ATOMIC WRITES
+            // ==========================================
             for (const log of logsToWrite) {
                 transaction.set(log.ref, log.data);
             }
-            
 
             transaction.set(paymentProofRef, {
                 id: paymentProofRef.id,
@@ -1043,83 +1169,52 @@ export const recordBulkManualPaymentAndUpdateClearance = async (
                 userId: studentId,
                 studentId: studentData?.studentId || "",
                 userName: `${studentData?.firstName || ""} ${studentData?.lastName || ""}`.trim(),
-                paymentType: overallPaymentType, // "fee", "fin", or "bulk payment"
-                referenceId: "bulk_transaction", // Can't be a single fee ID anymore
-                paymentHistoryId: [], // No payment history for bulk payment
+                paymentType: overallPaymentType,
+                referenceId: "bulk_transaction",
+                paymentHistoryId: [],
                 senderNumber: "",
                 referenceNumber: method === "gcash" && ref ? ref : "",
-                amount: totalAmount,
+                amount: settledTotal,
                 imageUrl: "",
                 status: PaymentStatus.VERIFIED,
-                submittedAt: Timestamp.now(),
+                submittedAt: now,
                 verifiedBy: adminId,
                 verifiedByName: adminName,
-                verifiedAt: Timestamp.now(),
+                verifiedAt: now,
                 rejectionReason: "",
                 notes: "Manual payment recorded from clearance page",
-                metadata: { items: itemDocsToUpdate.map(i => ({
-                    refId: i.refId,
-                    title: i.title,
-                    amount: i.paymentAmount,
-                    paymentType: i.data.paymentType || "bulk", 
-                    parentFineId: i.data.parentFineId || "",
-                    academicYear: i.academicYear,
-                    semester: i.semester
-                })) },
-                itemKeys: itemDocsToUpdate.map(i => i.data.feeItemId ?? i.refId), // fallback to refId
+                metadata: { items: settledMetadataItems },
+                itemKeys: settledItemKeys,
                 receiptCode: receipt,
                 isArchived: false,
-                updatedAt: Timestamp.now(),
+                updatedAt: now,
                 academicYear: term!.AY,
                 semester: term!.semester,
             });
 
-            const clearanceUpdates: Record<string, any> = {};
-
-            let balanceOverall = 0;
-
-            for (const { ref: itemRef, data, paymentAmount, refId } of itemDocsToUpdate) {
-                const currentPaidAmount = data.paidAmount || 0;
-                const totalRequiredAmount = data.amount || 0;
-
-                const newPaidAmount = currentPaidAmount + paymentAmount;
-                const newBalance = Math.max(0, totalRequiredAmount - newPaidAmount);
-                
-                let newStatus: "pending" | "partial" | "paid" = "pending";
-                if (newBalance <= 0) {
-                    newStatus = "paid";
-                } else if (newPaidAmount > 0) {
-                    newStatus = "partial";
-                }
-                if (!finesIdsToExclude.includes(refId)) {
-                    transaction.update(itemRef, {
-                        paidAmount: newPaidAmount,
-                        balance: newBalance,
-                        status: newStatus,
-                    });
-                }
-
-                // Prepare fields for the single clearance document update
-                clearanceUpdates[`blockingItems.${refId}.balance`] = newBalance;
-                clearanceUpdates[`blockingItems.${refId}.status`] = newBalance <= 0 ? "paid" : "unpaid";
-                clearanceUpdates[`blockingItems.${refId}.pendingReview`] = false;
-                
-                balanceOverall += newBalance;
+            for (const u of docUpdates) {
+                transaction.update(u.ref, u.data);
             }
-            clearanceUpdates[`status`] = balanceOverall == 0 ? "cleared" : "not_cleared" ;
-            if (fineParentId !== "" && totalFinesPaid > 0) {
-                await recalculateFines(fineParentId, null, totalFinesPaid, null, null);
-            }
-            if (Object.keys(clearanceUpdates).length > 0) {
+
+            if (clearanceSnap.exists() && Object.keys(clearanceUpdates).length > 0) {
                 transaction.update(clearanceRef, clearanceUpdates);
             }
 
-        const toDeductFees = totalAmount - totalFinesPaid;
-        await updateFineStats(`${term!.AY}-${term!.semester}-${currentUser.orgId}`, 0,totalFinesPaid);
-        await updateFeeStats(`${term!.AY}-${term!.semester}-${currentUser.orgId}`, 0,toDeductFees);
+            return { settledFeesTotal, settledFinesTotal };
         });
 
-        await recalculateClearanceStatus(studentId);
+        // Post-commit stats & clearance status sync (outside runTransaction so retries never double-deduct)
+        try {
+            if (committed.settledFinesTotal > 0) {
+                await updateFineStats(`${term!.AY}-${term!.semester}-${currentUser.orgId}`, 0, committed.settledFinesTotal);
+            }
+            if (committed.settledFeesTotal > 0) {
+                await updateFeeStats(`${term!.AY}-${term!.semester}-${currentUser.orgId}`, 0, committed.settledFeesTotal);
+            }
+            await recalculateClearanceStatus(studentId, term);
+        } catch (postError) {
+            console.error("Clearance bulk payment committed, but post-commit stats/clearance sync failed:", postError);
+        }
         const orgId = currentUser.orgId || '';
         // Granular Invalidation
         items.forEach(item => {
@@ -1161,6 +1256,7 @@ export const recordManualPaymentAndUpdateClearance = async (
     termPeriod?: any
 ) => {
     try {
+        assertOnline();
         const paymentAmount = parseFloat(amount);
         if (isNaN(paymentAmount) || paymentAmount <= 0) {
             throw new Error("Invalid payment amount");
@@ -1176,32 +1272,34 @@ export const recordManualPaymentAndUpdateClearance = async (
 
         const studentData = await getDoc(doc(db, "users", studentId));
 
-        let overallBalance = 0;
-
-        await runTransaction(db, async (transaction) => {
+        const appliedAmount = await runTransaction(db, async (transaction) => {
             const feeDoc = await transaction.get(feeRef);
             if (!feeDoc.exists()) {
                 throw new Error(`Fee document with ID ${feeId} does not exist.`);
             }
-            
+            const clearanceSnap = await transaction.get(clearanceRef);
+
             const feeData = feeDoc.data() as Fee;
+            if (feeData.status === "paid") {
+                throw new PaymentAlreadySettledError();
+            }
+
             const currentPaidAmount = feeData.paidAmount || 0;
             const totalRequiredAmount = feeData.amount || 0;
-
-            const newPaidAmount = currentPaidAmount + paymentAmount;
-            const newBalance = Math.max(0, totalRequiredAmount - newPaidAmount);
-            
-            let newStatus: "pending" | "partial" | "paid" = "pending";
-            if (newBalance <= 0) {
-                newStatus = "paid";
-            } else if (newPaidAmount > 0) {
-                newStatus = "partial";
+            const settlement = computeSettledBalance(totalRequiredAmount, currentPaidAmount, paymentAmount);
+            if (settlement.alreadySettled || settlement.appliedAmount <= 0) {
+                throw new PaymentAlreadySettledError();
             }
+
+            const newPaidAmount = settlement.newPaidAmount;
+            const newBalance = settlement.newBalance;
+            const newStatus: "pending" | "partial" | "paid" =
+                newBalance <= 0 ? "paid" : "partial";
 
             const newLog: PaymentLog = {
                 id: newLogRef.id,
                 paymentNumber: Date.now(), 
-                amount: paymentAmount,
+                amount: settlement.appliedAmount,
                 paymentMethod: method,
                 paymentProofId: paymentProofRef.id,
                 status: PaymentStatus.VERIFIED,
@@ -1228,7 +1326,7 @@ export const recordManualPaymentAndUpdateClearance = async (
                 paymentHistoryId: newLogRef.id,
                 senderNumber: method === "gcash" && senderNumber ? senderNumber : "",
                 referenceNumber: method === "gcash" && ref ? ref : "",
-                amount: paymentAmount,
+                amount: settlement.appliedAmount,
                 imageUrl: "",
                 status: PaymentStatus.VERIFIED,
                 submittedAt: Timestamp.now(),
@@ -1241,7 +1339,7 @@ export const recordManualPaymentAndUpdateClearance = async (
                     items: [{
                         refId: feeId,
                         title: feeData.title,
-                        amount: paymentAmount,
+                        amount: settlement.appliedAmount,
                         paymentType: PaymentType.FEES,
                         parentFineId: "",
                         academicYear: feeData.academicYear,
@@ -1262,31 +1360,34 @@ export const recordManualPaymentAndUpdateClearance = async (
                 status: newStatus,
             });
 
+            if (clearanceSnap.exists()) {
+                transaction.update(clearanceRef, {
+                    [`blockingItems.${feeId}.balance`]: newBalance,
+                    [`blockingItems.${feeId}.status`]: newBalance <= 0 ? "paid" : "unpaid", 
+                    [`blockingItems.${feeId}.pendingReview`]: false,
+                });
+            }
 
-            transaction.update(clearanceRef, {
-                [`blockingItems.${feeId}.balance`]: newBalance,
-                [`blockingItems.${feeId}.status`]: newBalance <= 0 ? "paid" : "unpaid", 
-                [`blockingItems.${feeId}.pendingReview`]: false,
-            });
+            return settlement.appliedAmount;
         });
 
-        const clearance = await getDoc(clearanceRef);
-        if (clearance.exists()) {
-            const data = clearance.data();
-
-            const blockingItems = data.blockingItems || {};
-            const allCleared = Object.values(blockingItems).every(
-                (item: any) => item.status === "paid" || item.balance <= 0
-            );
-
-            data.status = allCleared ? "cleared" : "not_cleared";
-            await setDoc(clearanceRef, data);
-        }
-        
         const orgId = currentUser.orgId || '';
-
-        await updateFeeStats(`${term!.AY}-${term!.semester}-${orgId}`, 0, paymentAmount);
-        await recalculateClearanceStatus(studentId);
+        try {
+            const clearance = await getDoc(clearanceRef);
+            if (clearance.exists()) {
+                const data = clearance.data();
+                const blockingItems = data.blockingItems || {};
+                const allCleared = Object.values(blockingItems).every(
+                    (item: any) => item.status === "paid" || item.balance <= 0
+                );
+                data.status = allCleared ? "cleared" : "not_cleared";
+                await setDoc(clearanceRef, data);
+            }
+            await updateFeeStats(`${term!.AY}-${term!.semester}-${orgId}`, 0, appliedAmount);
+            await recalculateClearanceStatus(studentId, term);
+        } catch (postError) {
+            console.error("Fee payment committed, but post-commit stats/clearance sync failed:", postError);
+        }
 
         cacheService.invalidate(CACHE_KEYS.feeDoc(feeId));
         cacheService.invalidate(CACHE_KEYS.feeLogs(feeId));

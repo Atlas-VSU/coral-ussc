@@ -3,11 +3,17 @@ import { ProofOfPayment } from "@/features/organization/fines/types";
 import { db } from "@/firebase/firebase.config";
 import { getCurrentUserData } from "@/firebase/users";
 import { Member } from "@/features/organization/members/types"; // Import Member type
-import { collection, doc, Timestamp, updateDoc } from "firebase/firestore";
+import { collection, doc, runTransaction, Timestamp, updateDoc } from "firebase/firestore";
 import { rejectPaymentHistory, verifyPaymentHistory } from "./paymentHistory";
 import { PaymentStatus } from "@/constants/status";
 import { generateReceiptId } from "@/features/organization/payments/utils";
 import { cacheService, CACHE_KEYS } from "@/services/cacheService";
+import {
+    assertOnline,
+    isAlreadySettledError,
+    isOfflinePaymentError,
+    PaymentAlreadySettledError,
+} from "@/firebase/payment/balanceGuard";
 
 
 export const updateProofOfPaymentHistoryId = async (proofOfPaymentId: string, paymentHistoryId: string) => {
@@ -28,15 +34,25 @@ export const updateProofOfPaymentHistoryId = async (proofOfPaymentId: string, pa
 }
 
 export const verifyPaymentProof = async (proofOfPayment: ProofOfPayment, verifier: Member, receipt?: string) => { 
+    assertOnline();
     try { 
         const docRef = doc(db, "proofOfPayments", proofOfPayment.id!);
-        await updateDoc(docRef, {
-            verifiedBy: verifier.id,
-            verifiedByName: verifier.firstName + " " + verifier.lastName,
-            verifiedAt: Timestamp.now(),
-            receiptCode: receipt,
-            status: PaymentStatus.VERIFIED,
-            updatedAt: Timestamp.now(),
+        await runTransaction(db, async (transaction) => {
+            const snap = await transaction.get(docRef);
+            if (!snap.exists()) {
+                throw new Error("Proof of payment not found.");
+            }
+            if (snap.data().status === PaymentStatus.VERIFIED) {
+                throw new PaymentAlreadySettledError();
+            }
+            transaction.update(docRef, {
+                verifiedBy: verifier.id || (verifier as any).uid || "",
+                verifiedByName: `${verifier.firstName || ""} ${verifier.lastName || ""}`.trim(),
+                verifiedAt: Timestamp.now(),
+                receiptCode: receipt ?? "",
+                status: PaymentStatus.VERIFIED,
+                updatedAt: Timestamp.now(),
+            });
         });
 
         const orgId = verifier.id || '';
@@ -44,7 +60,10 @@ export const verifyPaymentProof = async (proofOfPayment: ProofOfPayment, verifie
         
 
         //To Add: email capability
-    }catch(error){
+    } catch (error) {
+        if (isAlreadySettledError(error) || isOfflinePaymentError(error)) {
+            throw error;
+        }
         console.error("Error verifying payment proof:", error);
         throw new Error("Failed to verify payment proof. Please try again.");
     }
