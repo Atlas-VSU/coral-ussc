@@ -71,8 +71,9 @@ export const usePaymentApproval = () => {
                 }
                 await recalculateClearanceStatus(paymentOwner.id!, term);
                 
-                // Invalidate proof-of-payment cache for the owner
+                // Invalidate proof-of-payment caches for the owner
                 cacheService.invalidate(CACHE_KEYS.proofOfPaymentByUser(paymentOwner.id!, payment.orgId));
+                cacheService.invalidateByPrefix(`payments:proof:verified:user:${paymentOwner.id!}`);
 
                 const newReceiptData: ReceiptData = {
 
@@ -86,6 +87,8 @@ export const usePaymentApproval = () => {
                     paymentMethod: payment.paymentMethod,
                     AY: term!.AY,
                     semester: term!.semester,
+                    proofImageUrl: payment.imageUrl || undefined,
+                    referenceNo: payment.referenceNumber || undefined,
                 };
 
                 return {
