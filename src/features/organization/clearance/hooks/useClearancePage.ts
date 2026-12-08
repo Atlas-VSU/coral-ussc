@@ -149,6 +149,10 @@ export function useClearancePage(orgId: string | undefined) {
 
       // Invalidate cache
       cacheService.invalidate(CACHE_KEYS.proofOfPaymentByUser(payment.studentId, payment.orgId));
+      if (payment.userId) {
+        cacheService.invalidate(CACHE_KEYS.proofOfPaymentByUser(payment.userId, payment.orgId));
+        cacheService.invalidateByPrefix(`payments:proof:verified:user:${payment.userId}`);
+      }
 
       setReceiptData(result?.receipt!);
       setReceiptOpen(true);
@@ -203,6 +207,10 @@ export function useClearancePage(orgId: string | undefined) {
 
       // Invalidate cache
       cacheService.invalidate(CACHE_KEYS.proofOfPaymentByUser(payment.studentId, payment.orgId));
+      if (payment.userId) {
+        cacheService.invalidate(CACHE_KEYS.proofOfPaymentByUser(payment.userId, payment.orgId));
+        cacheService.invalidateByPrefix(`payments:proof:verified:user:${payment.userId}`);
+      }
 
       setPaymentReviewOpen(false)
     } finally {
@@ -296,8 +304,16 @@ export function useClearancePage(orgId: string | undefined) {
 
   const reviewData = useMemo(() => {
     if (!payment) return null
+    const isPending = payment.status === "pending"
     return {
-      lineItems: payment?.metadata.items?.map((p)=>({ label: p.title, amount: p.amount })) || [],
+      lineItems:
+        payment?.metadata?.items?.map((p) => ({
+          label: p.title,
+          sublabel: p.paymentType,
+          amount: p.amount,
+          group: p.paymentType,
+        })) || [],
+      showLineItemsTotal: Boolean(payment?.metadata?.items?.length),
       amountPaid: payment?.amount || 0,
       paymentMethod: payment?.paymentMethod,
       receiptContent: payment?.imageUrl,
@@ -305,12 +321,48 @@ export function useClearancePage(orgId: string | undefined) {
       studentId: payment?.studentId,
       typeLabel: payment?.paymentType,
       referenceNo: payment?.referenceNumber || "",
-      submittedAt: payment?.submittedAt.toDate().toISOString().slice(0, 10),
+      submittedAt: payment?.submittedAt?.toDate?.()?.toLocaleString() || "",
       notes: payment?.notes,
       approveConfirmMessage: "This item will be marked as cleared.",
-      declineRemarks: payment?.rejectionReason || ""
+      declineRemarks: payment?.rejectionReason || "",
+      reviewedBy: isPending ? "" : payment?.verifiedByName || "",
+      reviewedAt: isPending ? "" : payment?.verifiedAt?.toDate?.()?.toLocaleDateString() || "",
     }
   }, [payment, clearances])
+
+  const isReviewPending = payment?.status === "pending"
+
+  const handleViewReviewReceipt = () => {
+    if (!payment) return
+    const fallbackReceiptId = payment.id
+      ? `REC-${payment.id.slice(0, 8).toUpperCase()}`
+      : "N/A"
+    const resolvedDate =
+      payment.verifiedAt?.toDate?.()?.toLocaleString() ||
+      payment.submittedAt?.toDate?.()?.toLocaleString() ||
+      "N/A"
+
+    setReceiptData({
+      receiptId: payment.receiptCode || fallbackReceiptId,
+      studentName: payment.userName || "N/A",
+      studentId: payment.studentId || "N/A",
+      items:
+        payment.metadata?.items?.map((d) => ({
+          name: d.title,
+          type: d.paymentType as "fees" | "fines",
+          amount: d.amount,
+        })) ?? [],
+      total: payment.amount || 0,
+      date: resolvedDate,
+      verifiedByName: payment.verifiedByName || "Organization Administrator",
+      paymentMethod: payment.paymentMethod || "Cash",
+      AY: payment.academicYear || selected?.AY || AY,
+      semester: payment.semester || selected?.semester || sem,
+      proofImageUrl: payment.imageUrl || undefined,
+      referenceNo: payment.referenceNumber || undefined,
+    })
+    setReceiptOpen(true)
+  }
 
   const setPage = (page: number) => setCurrentPage(page)
   const updateSearch = (v: string) => { setSearch(v); setPage(1) }
@@ -420,6 +472,7 @@ export function useClearancePage(orgId: string | undefined) {
     paginated,
     totalPages,
     reviewData,
+    isReviewPending,
     stats,
     hasNextPage,
     AY,
@@ -460,6 +513,7 @@ export function useClearancePage(orgId: string | undefined) {
     openPaymentReview,
     handleApprovePayment,
     handleRejectPayment,
+    handleViewReviewReceipt,
     openLogPayment,
     handleLogPayment,
     hardRefresh: handleHardRefresh,
