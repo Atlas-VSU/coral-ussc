@@ -55,7 +55,7 @@ export function LogPaymentDialog({
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={(nextOpen) => { if (!isSubmitting) onOpenChange(nextOpen) }}>
       <DialogContent className="max-w-lg max-h-[85vh] overflow-y-auto">
         <DialogHeader>
           <DialogTitle>Unsettled Dues — {record?.userName}</DialogTitle>
@@ -184,7 +184,7 @@ export function LogPaymentDialog({
         )}
 
         <DialogFooter>
-          <LoadingButton variant="outline" onClick={() => onOpenChange(false)}>Cancel</LoadingButton>
+          <LoadingButton variant="outline" disabled={isSubmitting} onClick={() => onOpenChange(false)}>Cancel</LoadingButton>
           <LoadingButton
             disabled={selectedDues.length === 0}
             className="gap-1.5 bg-[#1B5E20] text-white hover:bg-[#2E7D32] dark:bg-green-700 dark:hover:bg-green-600"
