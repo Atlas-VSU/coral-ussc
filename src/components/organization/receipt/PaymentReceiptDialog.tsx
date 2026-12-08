@@ -26,6 +26,8 @@ export interface ReceiptData {
   paymentMethod: string
   AY: string
   semester: string
+  proofImageUrl?: string
+  referenceNo?: string
 }
 
 type Props = {
@@ -255,6 +257,13 @@ export default function PaymentReceiptDialog({ open, onOpenChange, data }: Props
         </div>
 
         <DialogFooter>
+          {data.proofImageUrl && (
+            <Button variant="outline" className="!bg-white text-black" asChild>
+              <a href={data.proofImageUrl} target="_blank" rel="noreferrer">
+                View Proof
+              </a>
+            </Button>
+          )}
           <Button variant="outline" className="!bg-white text-black" onClick={() => onOpenChange(false)}>
             Close
           </Button>
