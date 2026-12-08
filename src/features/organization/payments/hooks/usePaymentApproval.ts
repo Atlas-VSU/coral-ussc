@@ -19,6 +19,7 @@ import { useTermPeriod } from "../../term/hooks/useTermPeriod"
 import { getOrgById } from "@/firebase/organization"
 import { useAuth } from "@/hooks/useAuth"
 import { assertOnline, isAlreadySettledError, isOfflinePaymentError } from "@/firebase/payment/balanceGuard"
+import { HELPDESK_TOAST_ACTION } from "@/constants/links"
 
 
 export const usePaymentApproval = () => {
@@ -101,7 +102,9 @@ export const usePaymentApproval = () => {
                 throw error;
             }
             console.error("Failed payment approval.", error)
-            toast.error("Failed payment approval, please contact the developer")
+            toast.error("Failed payment approval, please contact the developer", {
+                action: HELPDESK_TOAST_ACTION,
+            })
             
         }
     }
@@ -157,7 +160,9 @@ export const usePaymentApproval = () => {
 
         } catch (error) {
             console.error("Error rejecting payment.")
-            toast.error("Failed payment rejection, please contact the developer")
+            toast.error("Failed payment rejection, please contact the developer", {
+                action: HELPDESK_TOAST_ACTION,
+            })
             
         }
     }
@@ -186,7 +191,9 @@ export const usePaymentApproval = () => {
                 throw error;
             }
             console.error("Failed payment approval.", error)
-            toast.error("Failed payment approval, please contact the developer")
+            toast.error("Failed payment approval, please contact the developer", {
+                action: HELPDESK_TOAST_ACTION,
+            })
             
         }
     }

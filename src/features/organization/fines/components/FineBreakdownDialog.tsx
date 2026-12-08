@@ -20,6 +20,7 @@ import { useTermPeriod } from "../../term/hooks/useTermPeriod";
 import { isAlreadySettledError, isOfflinePaymentError } from "@/firebase/payment/balanceGuard";
 import PaymentReceiptDialog, { ReceiptData } from "../../../../components/organization/receipt/PaymentReceiptDialog";
 import { toast } from "sonner";
+import { HELPDESK_TOAST_ACTION } from "@/constants/links";
 import { FineBreakdownSkeleton } from "@/features/organization/fines/components/FineBreakdownSkeleton";
 
 interface FineBreakdownDialogProps { 
@@ -113,7 +114,9 @@ export function FineBreakdownDialog({ open, onOpenChange, fines, onSuccess }: Fi
             toast.success("A Fine item was waived successfully.");
         }catch(error) {
             console.error("Failed to waive fine item:", error);
-            toast.error("Failed to waive fine item. Please try again or contact the developer.");
+            toast.error("Failed to waive fine item. Please try again or contact the developer.", {
+                action: HELPDESK_TOAST_ACTION,
+            });
         }
         finally {
             setIsSubmitting(false);
@@ -167,7 +170,9 @@ export function FineBreakdownDialog({ open, onOpenChange, fines, onSuccess }: Fi
                 toast.error((error as Error).message);
             } else {
                 console.error("Payment approval failed:", error);
-                toast.error("Failed to approve payment. Please try again or contact the developer.");
+                toast.error("Failed to approve payment. Please try again or contact the developer.", {
+                    action: HELPDESK_TOAST_ACTION,
+                });
             }
         }
     }
@@ -183,7 +188,9 @@ export function FineBreakdownDialog({ open, onOpenChange, fines, onSuccess }: Fi
             }
         } catch(error) {
             console.error("Payment rejection failed:", error);
-            toast.error("Failed to reject payment. Please try again or contact the developer.");
+            toast.error("Failed to reject payment. Please try again or contact the developer.", {
+                action: HELPDESK_TOAST_ACTION,
+            });
         } finally {
             setIsSubmitting(false);
         }
