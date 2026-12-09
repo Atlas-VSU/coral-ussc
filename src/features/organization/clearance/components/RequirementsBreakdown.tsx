@@ -1,6 +1,6 @@
 "use client"
 
-import { Check, Clock, X, Eye, PenLine } from "lucide-react"
+import { Check, Clock, X, Eye, PenLine, FileImage } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
@@ -37,7 +37,8 @@ export function RequirementsBreakdown({
     .filter(([_, item]) => item.pendingReview)
     .map(([refId, item]) => ({ refId, label: item.title }))
   
-  const {pendingPayments, loading} = useOnlinePaymentReview(clearance)
+  const { pendingPayments, verifiedPayments, loading } = useOnlinePaymentReview(clearance, term)
+  const verifiedOnlineProofs = verifiedPayments.filter((p) => Boolean(p.imageUrl))
 
   return (
     <div className="flex flex-col gap-3 py-4">
@@ -107,6 +108,20 @@ export function RequirementsBreakdown({
           onClick={() => onReviewPayment(p)}
         >
           <Eye className="size-3.5" /> Review Payment{pendingPayments.length > 1 ? ` (${index+1})` : ""}
+        </Button>
+      ))}
+      {verifiedOnlineProofs.length > 0 && verifiedOnlineProofs.map((p, index) => (
+        <Button
+          key={p.id || `verified-${index}`}
+          size="sm"
+          variant="outline"
+          className="w-full gap-1.5"
+          onClick={() => onReviewPayment(p)}
+        >
+          <FileImage className="size-3.5" />
+          {verifiedOnlineProofs.length > 1
+            ? `View Proof (${(p.paymentMethod || "Online").toUpperCase()} · ₱${(p.amount || 0).toLocaleString()})`
+            : "View Proof of Payment"}
         </Button>
       ))}
       {Object.values(clearance.blockingItems).some(i => i.status === "unpaid") && (pendingPayments.length === 0) && (

@@ -1,7 +1,39 @@
 import { useState, useMemo } from "react";
 import type { Fee, PaymentLog } from "../../fees/types";
+import type { ProofOfPayment } from "../../fines/types";
 import type { StudentFeeRow } from "./useFeesRoster";
 import { useRouter } from "next/navigation";
+import { useProofOfPaymentLookup } from "../../payments/hooks/useProofOfPaymentLookup";
+
+type EnrichedPaymentLog = PaymentLog & {
+  studentName?: string;
+  studentId?: string;
+  receiptContent?: string;
+  reviewedBy?: string;
+  reviewedAt?: PaymentLog["verifiedAt"];
+  declineRemarks?: string;
+  type?: string;
+};
+
+const hasCompleteProofDetails = (log: EnrichedPaymentLog) =>
+  Boolean(log.studentName) &&
+  (Boolean(log.receiptContent) || log.paymentMethod?.toLowerCase() === "cash");
+
+const mergeProofIntoLog = (
+  log: EnrichedPaymentLog,
+  proof: ProofOfPayment
+): EnrichedPaymentLog => ({
+  ...log,
+  receiptContent: log.receiptContent || proof.imageUrl || "",
+  gcashReference: log.gcashReference || proof.referenceNumber || "",
+  studentName: log.studentName || proof.userName || "",
+  studentId: log.studentId || proof.studentId || "",
+  reviewedBy: log.reviewedBy || proof.verifiedByName || log.verifiedByName || "",
+  reviewedAt: log.reviewedAt || proof.verifiedAt || log.verifiedAt,
+  notes: log.notes || proof.notes || "",
+  declineRemarks: log.declineRemarks || proof.rejectionReason || "",
+  type: log.type || proof.paymentType || "fees",
+});
 
 interface UseFeesRosterUIProps {
   fee: Fee;
@@ -55,8 +87,9 @@ export function useFeesRosterUI({
   const [isArchiving, setIsArchiving] = useState(false);
   const [viewMode, setViewMode] = useState<"card" | "table">("table");
 
-  const [selectedLog, setSelectedLog] = useState<PaymentLog | null>(null);
+  const [selectedLog, setSelectedLog] = useState<EnrichedPaymentLog | null>(null);
   const [detailOpen, setDetailOpen] = useState(false);
+  const { isLoadingProof, loadProof, cancelProofLoad } = useProofOfPaymentLookup();
   const [rejectOpen, setRejectOpen] = useState(false);
   const [rejectionReason, setRejectionReason] = useState("");
   const [manualLogOpen, setManualLogOpen] = useState(false);
@@ -97,9 +130,30 @@ export function useFeesRosterUI({
     setManualLogOpen(false);
   };
 
-  const handleViewDetails = (log: PaymentLog) => {
-    setSelectedLog(log);
+  const handleViewDetails = async (log: PaymentLog) => {
+    const enrichedLog = log as EnrichedPaymentLog;
+    setSelectedLog(enrichedLog);
     setDetailOpen(true);
+    cancelProofLoad();
+
+    if (!enrichedLog.paymentProofId || hasCompleteProofDetails(enrichedLog)) {
+      return;
+    }
+
+    const proof = await loadProof(enrichedLog.paymentProofId);
+    if (proof) {
+      setSelectedLog((prev) =>
+        prev && prev.id === enrichedLog.id ? mergeProofIntoLog(prev, proof) : prev
+      );
+    }
+  };
+
+  const handleDetailOpenChange = (open: boolean) => {
+    setDetailOpen(open);
+    if (!open) {
+      cancelProofLoad();
+      setSelectedLog(null);
+    }
   };
 
   const handleManualLogRequest = (studentId: string) => {
@@ -150,6 +204,7 @@ export function useFeesRosterUI({
       currentPage,
       selectedLog,
       detailOpen,
+      isLoadingProof,
       rejectOpen,
       rejectionReason,
       manualLogOpen,
@@ -169,7 +224,7 @@ export function useFeesRosterUI({
       setViewMode,
       setDataView: handleDataViewChange,
       setCurrentPage,
-      setDetailOpen,
+      setDetailOpen: handleDetailOpenChange,
       setRejectOpen,
       setRejectionReason,
       setManualLogOpen,

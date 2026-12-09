@@ -38,6 +38,7 @@ export default function ClearancePage({ orgId }: ClearancePageProps) {
     totalPages,
     totalCount,
     reviewData,
+    isReviewPending,
     stats, 
     search,
     AY,
@@ -62,6 +63,7 @@ export default function ClearancePage({ orgId }: ClearancePageProps) {
     openPaymentReview,
     handleApprovePayment,
     handleRejectPayment,
+    handleViewReviewReceipt,
     openLogPayment,
     handleLogPayment,
     hardRefresh,
@@ -195,9 +197,20 @@ export default function ClearancePage({ orgId }: ClearancePageProps) {
       <PaymentReviewDialog
         open={paymentReviewOpen}
         onOpenChange={setPaymentReviewOpen}
+        title={
+          isReviewPending
+            ? "Review Payment Submission"
+            : "Verified Payment Details"
+        }
+        description={
+          isReviewPending
+            ? "Review the payment details and approve or reject the submission."
+            : "View the verified payment details and uploaded proof of payment."
+        }
         data={reviewData}
-        onApprove={handleApprovePayment}
-        onReject={handleRejectPayment}
+        onApprove={isReviewPending ? handleApprovePayment : undefined}
+        onReject={isReviewPending ? handleRejectPayment : undefined}
+        onViewReceipt={!isReviewPending ? handleViewReviewReceipt : undefined}
         isProcessing={isProcessing}
       />
 

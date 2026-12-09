@@ -4,6 +4,7 @@ import { doc, updateDoc, Timestamp, getDoc, collection, getDocs, query, where } 
 import { cacheService, CACHE_KEYS } from "@/services/cacheService";
 import { getCurrentUserData } from "@/firebase/users";
 import { Member } from "@/features/organization/members/types";
+import { computeSettledBalance } from "@/firebase/payment/balanceGuard";
 
 
   // Centralized error handler
@@ -40,19 +41,29 @@ export const recalculateFines = async (fineId: string, addedAmount?: number | nu
                 newStatus = FineStatus.PARTIAL;
             }
         }
-        let newPaidAmount = fineData.paidAmount;
-        if (payment != null) {
-            newPaidAmount += payment;
-            newBalance = newAccumulatedAmount - newPaidAmount;
-            if(newBalance <= 0){
-                newStatus = FineStatus.PAID;
+        let newPaidAmount = fineData.paidAmount || 0;
+        if (payment != null && payment > 0) {
+            // Respect waived amounts when computing the remaining collectible ceiling
+            const collectibleTotal = Math.max(0, newAccumulatedAmount - (newWaivedAmount || 0));
+            const settlement = computeSettledBalance(collectibleTotal, newPaidAmount, payment);
+            if (settlement.alreadySettled) {
+                return {
+                    success: false,
+                    alreadyPaid: true,
+                    balance: 0,
+                    status: FineStatus.PAID,
+                };
             }
-            else if (payment > 0 && fineData.accumulatedAmount > 0) {
+            newPaidAmount = settlement.newPaidAmount;
+            newBalance = settlement.newBalance;
+            if (newBalance <= 0) {
+                newStatus = FineStatus.PAID;
+            } else if (settlement.appliedAmount > 0 && newAccumulatedAmount > 0) {
                 newStatus = FineStatus.PARTIAL;
             }
         }
         if (waived && waivedAmount) {
-            newBalance -= waivedAmount;
+            newBalance = Math.max(0, newBalance - waivedAmount);
             if(newBalance <= 0){
                 newStatus = FineStatus.WAIVED;
             }

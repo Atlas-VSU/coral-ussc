@@ -150,7 +150,7 @@ export const getCurrentUserData = async () => {
       console.error("Authenticated user's document not found in Firestore.");
       return null;
     }
-    const data = { uid: userDocSnap.data().id, ...userDocSnap.data() } as any;
+    const data = { id: userDocSnap.id, uid: currentUser.uid, ...userDocSnap.data() } as any;
     return data;
     
 

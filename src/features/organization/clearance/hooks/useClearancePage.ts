@@ -24,6 +24,7 @@ import { exportClearanceToCSV, exportPastTermClearanceToCSV } from "@/utils/expo
 import { useTermPeriod } from "../../term/hooks/useTermPeriod"
 import { getOrgById } from "@/firebase/organization"
 import type { ExportPastClearancesOptions } from "../components/ExportPastClearancesDialog"
+import { isAlreadySettledError, isOfflinePaymentError } from "@/firebase/payment/balanceGuard"
 
 export function useClearancePage(orgId: string | undefined) {
   const { user: currentUser } = useAuth()
@@ -38,6 +39,7 @@ export function useClearancePage(orgId: string | undefined) {
   const [isExporting, setIsExporting] = useState(false)
   const [pastExportOpen, setPastExportOpen] = useState(false)
   const [isExportingPast, setIsExportingPast] = useState(false)
+  const isLoggingPaymentRef = useRef(false)
 
   const { active, selected } = useTermPeriod()
   const user = useAuth();
@@ -147,6 +149,10 @@ export function useClearancePage(orgId: string | undefined) {
 
       // Invalidate cache
       cacheService.invalidate(CACHE_KEYS.proofOfPaymentByUser(payment.studentId, payment.orgId));
+      if (payment.userId) {
+        cacheService.invalidate(CACHE_KEYS.proofOfPaymentByUser(payment.userId, payment.orgId));
+        cacheService.invalidateByPrefix(`payments:proof:verified:user:${payment.userId}`);
+      }
 
       setReceiptData(result?.receipt!);
       setReceiptOpen(true);
@@ -201,6 +207,10 @@ export function useClearancePage(orgId: string | undefined) {
 
       // Invalidate cache
       cacheService.invalidate(CACHE_KEYS.proofOfPaymentByUser(payment.studentId, payment.orgId));
+      if (payment.userId) {
+        cacheService.invalidate(CACHE_KEYS.proofOfPaymentByUser(payment.userId, payment.orgId));
+        cacheService.invalidateByPrefix(`payments:proof:verified:user:${payment.userId}`);
+      }
 
       setPaymentReviewOpen(false)
     } finally {
@@ -217,12 +227,23 @@ export function useClearancePage(orgId: string | undefined) {
   }
 
   const handleLogPayment = async () => {
-    const org = await getOrgById(user.user?.orgId!)
-    if (!logPaymentTarget || selection.selectedRefIds.size === 0 || !org) return
+    if (isLoggingPaymentRef.current) return
+    if (!logPaymentTarget || selection.selectedRefIds.size === 0) return
+    if (typeof navigator !== "undefined" && !navigator.onLine) {
+      toast.error("You appear to be offline. Please check your internet connection and try again.")
+      return
+    }
 
+    isLoggingPaymentRef.current = true
     setIsProcessing(true)
-    const receipt = generateReceiptId(org.shortName);
     try {
+      const org = await getOrgById(user.user?.orgId!)
+      if (!org) {
+        toast.error("Organization not found")
+        return
+      }
+
+      const receipt = generateReceiptId(org.shortName);
       await logManualPayment(
         logPaymentTarget.id,
         Array.from(selection.selectedRefIds),
@@ -235,7 +256,14 @@ export function useClearancePage(orgId: string | undefined) {
       cacheService.invalidate(CACHE_KEYS.clearanceDoc(logPaymentTarget.id));
       
       idCounter.current += 1
-      const currentUser = await getCurrentUserData() as unknown as Member;
+      let verifierName = currentUser ? `${currentUser.firstName} ${currentUser.lastName}`.trim() : "Admin";
+      try {
+        const freshUser = await getCurrentUserData() as unknown as Member;
+        if (freshUser) verifierName = `${freshUser.firstName} ${freshUser.lastName}`.trim();
+      } catch {
+        // Fallback to auth context name if post-commit user fetch fails
+      }
+
       setReceiptData({
         receiptId: receipt,
         studentName: logPaymentTarget.userName,
@@ -247,7 +275,7 @@ export function useClearancePage(orgId: string | undefined) {
         })),
         total: selection.total,
         date: new Date().toLocaleString(),
-        verifiedByName: currentUser.firstName + " " + currentUser.lastName,
+        verifiedByName: verifierName,
         paymentMethod: "Cash",
         AY: selected!.AY,
         semester: selected!.semester,
@@ -258,15 +286,34 @@ export function useClearancePage(orgId: string | undefined) {
       toast.success(`Payment logged for ${logPaymentTarget.userName}`)
       setLogPaymentTarget(null)
       selection.clearSelection()
+    } catch (error) {
+      if (isAlreadySettledError(error)) {
+        toast.info("This payment has already been logged.")
+        setLogPaymentOpen(false)
+        setLogPaymentTarget(null)
+        selection.clearSelection()
+        baseHardRefresh()
+      } else if (isOfflinePaymentError(error)) {
+        toast.error((error as Error).message)
+      }
     } finally {
+      isLoggingPaymentRef.current = false
       setIsProcessing(false)
     }
   }
 
   const reviewData = useMemo(() => {
     if (!payment) return null
+    const isPending = payment.status === "pending"
     return {
-      lineItems: payment?.metadata.items?.map((p)=>({ label: p.title, amount: p.amount })) || [],
+      lineItems:
+        payment?.metadata?.items?.map((p) => ({
+          label: p.title,
+          sublabel: p.paymentType,
+          amount: p.amount,
+          group: p.paymentType,
+        })) || [],
+      showLineItemsTotal: Boolean(payment?.metadata?.items?.length),
       amountPaid: payment?.amount || 0,
       paymentMethod: payment?.paymentMethod,
       receiptContent: payment?.imageUrl,
@@ -274,12 +321,48 @@ export function useClearancePage(orgId: string | undefined) {
       studentId: payment?.studentId,
       typeLabel: payment?.paymentType,
       referenceNo: payment?.referenceNumber || "",
-      submittedAt: payment?.submittedAt.toDate().toISOString().slice(0, 10),
+      submittedAt: payment?.submittedAt?.toDate?.()?.toLocaleString() || "",
       notes: payment?.notes,
       approveConfirmMessage: "This item will be marked as cleared.",
-      declineRemarks: payment?.rejectionReason || ""
+      declineRemarks: payment?.rejectionReason || "",
+      reviewedBy: isPending ? "" : payment?.verifiedByName || "",
+      reviewedAt: isPending ? "" : payment?.verifiedAt?.toDate?.()?.toLocaleDateString() || "",
     }
   }, [payment, clearances])
+
+  const isReviewPending = payment?.status === "pending"
+
+  const handleViewReviewReceipt = () => {
+    if (!payment) return
+    const fallbackReceiptId = payment.id
+      ? `REC-${payment.id.slice(0, 8).toUpperCase()}`
+      : "N/A"
+    const resolvedDate =
+      payment.verifiedAt?.toDate?.()?.toLocaleString() ||
+      payment.submittedAt?.toDate?.()?.toLocaleString() ||
+      "N/A"
+
+    setReceiptData({
+      receiptId: payment.receiptCode || fallbackReceiptId,
+      studentName: payment.userName || "N/A",
+      studentId: payment.studentId || "N/A",
+      items:
+        payment.metadata?.items?.map((d) => ({
+          name: d.title,
+          type: d.paymentType as "fees" | "fines",
+          amount: d.amount,
+        })) ?? [],
+      total: payment.amount || 0,
+      date: resolvedDate,
+      verifiedByName: payment.verifiedByName || "Organization Administrator",
+      paymentMethod: payment.paymentMethod || "Cash",
+      AY: payment.academicYear || selected?.AY || AY,
+      semester: payment.semester || selected?.semester || sem,
+      proofImageUrl: payment.imageUrl || undefined,
+      referenceNo: payment.referenceNumber || undefined,
+    })
+    setReceiptOpen(true)
+  }
 
   const setPage = (page: number) => setCurrentPage(page)
   const updateSearch = (v: string) => { setSearch(v); setPage(1) }
@@ -389,6 +472,7 @@ export function useClearancePage(orgId: string | undefined) {
     paginated,
     totalPages,
     reviewData,
+    isReviewPending,
     stats,
     hasNextPage,
     AY,
@@ -429,6 +513,7 @@ export function useClearancePage(orgId: string | undefined) {
     openPaymentReview,
     handleApprovePayment,
     handleRejectPayment,
+    handleViewReviewReceipt,
     openLogPayment,
     handleLogPayment,
     hardRefresh: handleHardRefresh,

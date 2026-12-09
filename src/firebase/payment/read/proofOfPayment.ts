@@ -164,6 +164,46 @@ export const getPendingProofOfPaymentsByUserId = async (userId: string, orgId?:s
     );
 }
 
+export const getVerifiedProofOfPaymentsByUserId = async (
+  userId: string,
+  orgId?: string,
+  selectedTerm?: { AY: string; semester: string } | null
+): Promise<ProofOfPayment[]> => {
+  const term = selectedTerm || await getActiveTerm();
+  if (!term) return [];
+  const termKey = `${term.AY}-${term.semester}`;
+
+  return cacheService.getOrFetch(
+    CACHE_KEYS.verifiedProofsByUser(userId, orgId || "unknown", termKey),
+    async () => {
+      try {
+        const constraints: QueryConstraint[] = [
+          where("isArchived", "==", false),
+          where("userId", "==", userId),
+          where("status", "==", "verified"),
+          where("academicYear", "==", term.AY),
+          where("semester", "==", term.semester),
+        ];
+        if (orgId) {
+          constraints.push(where("orgId", "==", orgId));
+        }
+        const docSnap = await getDocs(query(collection(db, "proofOfPayments"), ...constraints));
+        if (docSnap.empty) return [];
+        const docs = docSnap.docs.map((d) => ({ id: d.id, ...d.data() } as ProofOfPayment));
+        return docs.sort(
+          (a, b) =>
+            (b.verifiedAt?.toMillis?.() ?? b.submittedAt?.toMillis?.() ?? 0) -
+            (a.verifiedAt?.toMillis?.() ?? a.submittedAt?.toMillis?.() ?? 0)
+        );
+      } catch (error) {
+        console.error("Error fetching verified proofs of payment:", error);
+        return [];
+      }
+    },
+    CACHE_DURATIONS.PAYMENTS
+  );
+};
+
 export const getProofOfPaymentsCount = async (
   orgId: string,
   statusFilter: string = "all",
