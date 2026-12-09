@@ -179,6 +179,65 @@ export function usePaymentsPage() {
     [user?.role, user?.orgId, currentOrgIdRef],
   );
 
+  useEffect(() => {
+    const orgId = user?.orgId || currentOrgIdRef.current
+    if (!orgId) return
+    let cancelled = false
+    setIsLoadingPaymentAcceptance(true)
+    getOrgById(orgId)
+      .then((org) => {
+        if (cancelled) return
+        if (org) {
+          setIsAcceptingPayments(org.isAcceptingPayments !== false)
+        } else {
+          setIsAcceptingPayments(null)
+          toast.error("Could not verify student portal payment status.")
+        }
+      })
+      .catch((err) => {
+        console.error("Error fetching org payment status:", err)
+        if (!cancelled) {
+          setIsAcceptingPayments(null)
+          toast.error("Failed to load student portal payment status.")
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingPaymentAcceptance(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [user?.orgId, currentOrgIdRef])
+
+  const handleTogglePaymentAcceptance = useCallback(async (nextState: boolean) => {
+    if (!user?.role || !["admin", "super-admin"].includes(user.role)) {
+      toast.error("Organization administrator access is required")
+      return false
+    }
+    const orgId = user?.orgId || currentOrgIdRef.current
+    if (!orgId) {
+      toast.error("Organization not found")
+      return false
+    }
+    setIsUpdatingPaymentAcceptance(true)
+    try {
+      await updateOrgPaymentAcceptance(orgId, nextState)
+      setIsAcceptingPayments(nextState)
+      toast.success(
+        nextState
+          ? "Student portal payments enabled"
+          : "Student portal payments temporarily disabled"
+      )
+      return true
+    } catch (error) {
+      console.error("Error updating payment acceptance:", error)
+      toast.error("Failed to update student portal payment status. Please try again.")
+      return false
+    } finally {
+      setIsUpdatingPaymentAcceptance(false)
+    }
+  }, [user?.role, user?.orgId, currentOrgIdRef])
+
   // ── Sync payments into local state ───────────────────────────────────────
   useEffect(() => {
     setPaymentsList(payments);
