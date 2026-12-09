@@ -209,34 +209,34 @@ export function usePaymentsPage() {
     }
   }, [user?.orgId, currentOrgIdRef])
 
-  const handleTogglePaymentAcceptance = useCallback(async (nextState: boolean) => {
-    if (!user?.role || !["admin", "super-admin"].includes(user.role)) {
-      toast.error("Organization administrator access is required")
-      return false
-    }
-    const orgId = user?.orgId || currentOrgIdRef.current
-    if (!orgId) {
-      toast.error("Organization not found")
-      return false
-    }
-    setIsUpdatingPaymentAcceptance(true)
-    try {
-      await updateOrgPaymentAcceptance(orgId, nextState)
-      setIsAcceptingPayments(nextState)
-      toast.success(
-        nextState
-          ? "Student portal payments enabled"
-          : "Student portal payments temporarily disabled"
-      )
-      return true
-    } catch (error) {
-      console.error("Error updating payment acceptance:", error)
-      toast.error("Failed to update student portal payment status. Please try again.")
-      return false
-    } finally {
-      setIsUpdatingPaymentAcceptance(false)
-    }
-  }, [user?.role, user?.orgId, currentOrgIdRef])
+  // const handleTogglePaymentAcceptance = useCallback(async (nextState: boolean) => {
+  //   if (!user?.role || !["admin", "super-admin"].includes(user.role)) {
+  //     toast.error("Organization administrator access is required")
+  //     return false
+  //   }
+  //   const orgId = user?.orgId || currentOrgIdRef.current
+  //   if (!orgId) {
+  //     toast.error("Organization not found")
+  //     return false
+  //   }
+  //   setIsUpdatingPaymentAcceptance(true)
+  //   try {
+  //     await updateOrgPaymentAcceptance(orgId, nextState)
+  //     setIsAcceptingPayments(nextState)
+  //     toast.success(
+  //       nextState
+  //         ? "Student portal payments enabled"
+  //         : "Student portal payments temporarily disabled"
+  //     )
+  //     return true
+  //   } catch (error) {
+  //     console.error("Error updating payment acceptance:", error)
+  //     toast.error("Failed to update student portal payment status. Please try again.")
+  //     return false
+  //   } finally {
+  //     setIsUpdatingPaymentAcceptance(false)
+  //   }
+  // }, [user?.role, user?.orgId, currentOrgIdRef])
 
   // ── Sync payments into local state ───────────────────────────────────────
   useEffect(() => {
