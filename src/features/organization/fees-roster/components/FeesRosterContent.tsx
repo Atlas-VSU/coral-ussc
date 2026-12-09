@@ -131,6 +131,7 @@ export function FeesRosterContent({
     viewMode,
     selectedLog,
     detailOpen,
+    isLoadingProof,
     rejectOpen,
     rejectionReason,
     manualLogOpen,
@@ -500,7 +501,18 @@ export function FeesRosterContent({
           receiptContent: (selectedLog as any)?.receiptContent || "",
           referenceNo: selectedLog?.gcashReference || "",
           typeLabel: (selectedLog as any)?.type || "",
-          reviewedBy: (selectedLog as any)?.reviewedBy || "",
+          reviewedBy:
+            selectedLog?.status !== "pending"
+              ? (selectedLog as any)?.reviewedBy ||
+                selectedLog?.verifiedByName ||
+                ""
+              : "",
+          reviewedAt:
+            selectedLog?.status !== "pending"
+              ? (selectedLog as any)?.reviewedAt?.toDate?.()?.toLocaleDateString() ||
+                selectedLog?.verifiedAt?.toDate?.()?.toLocaleDateString() ||
+                ""
+              : "",
           notes:
             (selectedLog as any)?.notes ||
             (selectedLog as any)?.metadata?.notes ||
@@ -512,11 +524,14 @@ export function FeesRosterContent({
             ? async () => await handleApprove(selectedLog!.paymentProofId!)
             : undefined
         }
-        onReject={async (reason) => {
-          if (selectedLog?.status === "pending")
-            await handleReject(selectedLog!.paymentProofId!, reason);
-        }}
+        onReject={
+          selectedLog?.status === "pending"
+            ? async (reason) =>
+                await handleReject(selectedLog!.paymentProofId!, reason)
+            : undefined
+        }
         isProcessing={isSubmitting}
+        isProofLoading={isLoadingProof}
       />
     </div>
   );

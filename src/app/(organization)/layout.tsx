@@ -2,6 +2,7 @@
 import { AdminSidebar } from "@/components/organization/nav-bar/AdminSidebar";
 import { MobileBottomNav } from "@/components/organization/nav-bar/mobile-bottom-nav";
 import { PeriodSelector } from "@/features/organization/term/components/TermSelector";
+import { HelpdeskReferral } from "@/components/organization/general/HelpdeskReferral";
 import {
   LayoutDashboard,
   Calendar,
@@ -220,10 +221,11 @@ export default function OrganizationLayout({
       />
       <div className="flex-1 flex flex-col min-w-0">
         <div className="sticky md:top-[50px] xl:top-0 z-40 bg-background/80 backdrop-blur-md border-b px-5 sm:px-6 xl:px-8 py-3 flex items-center justify-end shadow-sm">
-          <div className="flex items-center gap-3 w-full">
-            <div className="w-full">
+          <div className="flex items-center gap-2 w-full">
+            <div className="flex-1 min-w-0">
               <PeriodSelector />
             </div>
+            <HelpdeskReferral variant="topbar" />
           </div>
         </div>
         <main className="flex-1 md:mt-14 xl:mt-0">

@@ -16,6 +16,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
+import { Skeleton } from "@/components/ui/skeleton"
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -78,8 +79,9 @@ interface PaymentReviewDialogProps {
   onApprove?: () => Promise<void>
   onReject?: (reason: string) => Promise<void>
   onViewReceipt?: (bool: boolean) => void
-  isProcessing?: boolean,
-  isLoading?: boolean,
+  isProcessing?: boolean
+  isLoading?: boolean
+  isProofLoading?: boolean
 }
 
 // ─── Component ──────────────────────────────────────────────────────────────
@@ -95,6 +97,7 @@ export function PaymentReviewDialog({
   isProcessing = false,
   onViewReceipt,
   isLoading,
+  isProofLoading = false,
 }: PaymentReviewDialogProps) {
   const [approveConfirmOpen, setApproveConfirmOpen] = useState(false)
   const [rejectOpen, setRejectOpen] = useState(false)
@@ -180,7 +183,7 @@ export function PaymentReviewDialog({
     <>
       {/* ── Main review dialog ─────────────────────────────────────────── */}
       <Dialog open={open} onOpenChange={onOpenChange}>
-        <DialogContent className="max-w-lg">
+        <DialogContent className="max-h-[90vh] max-w-lg overflow-y-auto">
           <DialogHeader>
             <DialogTitle>{title}</DialogTitle>
             <DialogDescription>{description}</DialogDescription>
@@ -216,26 +219,31 @@ export function PaymentReviewDialog({
               {renderLineItems()}
 
               {/* Receipt placeholder */}
-             {data.paymentMethod !== "cash" && data.receiptContent && (
-                <div className="group relative h-48 w-full rounded-md border bg-muted/3 ">
-                  <img
-                    src={data.receiptContent}
-                    alt="Receipt"
-                    className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
-                  />
-                  
-                  {/* Overlay on Hover */}
-                  <div className="absolute inset-0 flex items-center justify-center bg-black/40 opacity-0 transition-opacity group-hover:opacity-100">
-                    <a 
-                      href={data.receiptContent} 
-                      target="_blank" 
-                      rel="noreferrer" 
-                      className="text-xs font-medium text-white underline"
-                    >
-                      View Full Receipt
-                    </a>
+              {isProofLoading ? (
+                <Skeleton className="h-48 w-full rounded-md" />
+              ) : (
+                data.paymentMethod?.toLowerCase() !== "cash" &&
+                data.receiptContent && (
+                  <div className="group relative h-48 w-full overflow-hidden rounded-md border bg-muted/3">
+                    <img
+                      src={data.receiptContent}
+                      alt="Receipt"
+                      className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-105"
+                    />
+
+                    {/* Overlay on Hover */}
+                    <div className="absolute inset-0 flex items-center justify-center bg-black/40 opacity-0 transition-opacity group-hover:opacity-100">
+                      <a
+                        href={data.receiptContent}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-xs font-medium text-white underline"
+                      >
+                        View Full Receipt
+                      </a>
+                    </div>
                   </div>
-                </div>
+                )
               )}
 
               <Separator />

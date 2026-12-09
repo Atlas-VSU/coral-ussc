@@ -420,6 +420,7 @@ export const CACHE_KEYS = {
   proofOfPayments:     (orgId: string) => `payments:proofs:${orgId}`,
   proofOfPayment:      (id: string)    => `payments:proof:${id}`,
   proofOfPaymentByUser: (userId: string, orgId: string) => `payments:proof:user:${userId}:${orgId}`,
+  verifiedProofsByUser: (userId: string, orgId: string, termKey: string) => `payments:proof:verified:user:${userId}:${orgId}:${termKey}`,
 
   // Payment history
   paymentHistory:  (refId: string)               => `payments:history:${refId}`,

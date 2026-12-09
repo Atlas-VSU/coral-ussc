@@ -15,9 +15,12 @@ import { ManualPaymentDialog } from "./ManualPaymentDialog";
 import { PaymentReviewDialog } from "@/components/organization/receipt/PaymentReviewDialog";
 import { useFineItems } from "../hooks/useFineItems";
 import { usePaymentApproval } from "../../payments/hooks/usePaymentApproval";
+import { useProofOfPaymentLookup } from "../../payments/hooks/useProofOfPaymentLookup";
+import { useTermPeriod } from "../../term/hooks/useTermPeriod";
 import { isAlreadySettledError, isOfflinePaymentError } from "@/firebase/payment/balanceGuard";
 import PaymentReceiptDialog, { ReceiptData } from "../../../../components/organization/receipt/PaymentReceiptDialog";
 import { toast } from "sonner";
+import { HELPDESK_TOAST_ACTION } from "@/constants/links";
 import { FineBreakdownSkeleton } from "@/features/organization/fines/components/FineBreakdownSkeleton";
 
 interface FineBreakdownDialogProps { 
@@ -30,6 +33,9 @@ interface FineBreakdownDialogProps {
 export function FineBreakdownDialog({ open, onOpenChange, fines, onSuccess }: FineBreakdownDialogProps) {
 
     const [paymentOpen, setPaymentOpen] = useState(false);
+    const [activeReviewPayment, setActiveReviewPayment] = useState<ProofOfPayment | null>(null);
+    const { isLoadingProof, loadProof, cancelProofLoad } = useProofOfPaymentLookup();
+    const [closeDialogAfterReceipt, setCloseDialogAfterReceipt] = useState(false);
     const [itemOpen, setItemOpen] = useState(false);
     const [fineItems, setFineItems] = useState<FineItem[]>([]);
     const [pendingAppealItems, setPendingAppealItems] = useState<FineItem[]>([]);
@@ -55,6 +61,7 @@ export function FineBreakdownDialog({ open, onOpenChange, fines, onSuccess }: Fi
     } = useFineItems(fines || ({} as StudentFines));
   
     const { _approvePayment, _rejectPayment, _waiveFinePayment } = usePaymentApproval();
+    const { selected: selectedTerm } = useTermPeriod();
     
     const fetchFineItems = useCallback(async (fineId: string) => {
         try {
@@ -107,7 +114,9 @@ export function FineBreakdownDialog({ open, onOpenChange, fines, onSuccess }: Fi
             toast.success("A Fine item was waived successfully.");
         }catch(error) {
             console.error("Failed to waive fine item:", error);
-            toast.error("Failed to waive fine item. Please try again or contact the developer.");
+            toast.error("Failed to waive fine item. Please try again or contact the developer.", {
+                action: HELPDESK_TOAST_ACTION,
+            });
         }
         finally {
             setIsSubmitting(false);
@@ -148,6 +157,7 @@ export function FineBreakdownDialog({ open, onOpenChange, fines, onSuccess }: Fi
             if (!result) return;
             const receipt = result.receipt as ReceiptData;
             setReceiptData(receipt);
+            setCloseDialogAfterReceipt(true);
             setPaymentOpen(false);
             setReceiptOpen(true);
             toast.success("A payment was logged successfully.");
@@ -160,7 +170,9 @@ export function FineBreakdownDialog({ open, onOpenChange, fines, onSuccess }: Fi
                 toast.error((error as Error).message);
             } else {
                 console.error("Payment approval failed:", error);
-                toast.error("Failed to approve payment. Please try again or contact the developer.");
+                toast.error("Failed to approve payment. Please try again or contact the developer.", {
+                    action: HELPDESK_TOAST_ACTION,
+                });
             }
         }
     }
@@ -176,11 +188,104 @@ export function FineBreakdownDialog({ open, onOpenChange, fines, onSuccess }: Fi
             }
         } catch(error) {
             console.error("Payment rejection failed:", error);
-            toast.error("Failed to reject payment. Please try again or contact the developer.");
+            toast.error("Failed to reject payment. Please try again or contact the developer.", {
+                action: HELPDESK_TOAST_ACTION,
+            });
         } finally {
             setIsSubmitting(false);
         }
     }
+
+    const handleOpenPendingReview = () => {
+        if (!pendingPayment) return;
+        cancelProofLoad();
+        setActiveReviewPayment(pendingPayment);
+        setPaymentOpen(true);
+    };
+
+    const handleOpenVerifiedPayment = async (log: FinesPaymentLog) => {
+        if (!log.paymentProofId) {
+            toast.info("No proof record available for this payment.");
+            return;
+        }
+        setActiveReviewPayment({
+            id: log.paymentProofId,
+            orgId: fines?.orgId || "",
+            userId: fines?.userId || "",
+            userName: fines?.userName || "",
+            studentId: fines?.studentId || "",
+            paymentType: "fines",
+            referenceId: fines?.id || "",
+            paymentHistoryId: log.id,
+            paymentMethod: log.paymentMethod,
+            senderNumber: "",
+            referenceNumber: log.gcashReference || "",
+            amount: log.amount || 0,
+            imageUrl: "",
+            status: "verified",
+            submittedAt: log.paidAt,
+            verifiedBy: log.verifiedBy || "",
+            verifiedByName: log.verifiedByName || "",
+            verifiedAt: log.verifiedAt,
+            rejectionReason: "",
+            notes: log.notes || "",
+            metadata: { items: [] },
+            isArchived: false,
+            updatedAt: log.verifiedAt || log.paidAt,
+        } as ProofOfPayment);
+        setPaymentOpen(true);
+
+        const proof = await loadProof(log.paymentProofId);
+        if (proof) {
+            setActiveReviewPayment(proof);
+        }
+    };
+
+    const handleViewVerifiedReceipt = (proof: ProofOfPayment) => {
+        const fallbackReceiptId = proof.id
+            ? `REC-${proof.id.slice(0, 8).toUpperCase()}`
+            : "N/A";
+        const resolvedDate =
+            proof.verifiedAt?.toDate?.()?.toLocaleString() ||
+            proof.submittedAt?.toDate?.()?.toLocaleString() ||
+            "N/A";
+        setReceiptData({
+            receiptId: proof.receiptCode || fallbackReceiptId,
+            studentName: proof.userName || fines?.userName || "N/A",
+            studentId: proof.studentId || fines?.studentId || "N/A",
+            items:
+                proof.metadata?.items?.map((d) => ({
+                    name: d.title,
+                    type: d.paymentType as "fees" | "fines",
+                    amount: d.amount,
+                })) ?? [],
+            total: proof.amount || 0,
+            date: resolvedDate,
+            verifiedByName: proof.verifiedByName || "Organization Administrator",
+            paymentMethod: proof.paymentMethod || "Cash",
+            AY: proof.academicYear || fines?.academicYear || selectedTerm?.AY || "",
+            semester: proof.semester || fines?.semester || selectedTerm?.semester || "",
+            proofImageUrl: proof.imageUrl || undefined,
+            referenceNo: proof.referenceNumber || undefined,
+        });
+        setCloseDialogAfterReceipt(false);
+        setReceiptOpen(true);
+    };
+
+    const isPendingReview = activeReviewPayment?.status === "pending";
+    const reviewLineItems = isPendingReview && paymentCoveredFineItems.length > 0
+        ? paymentCoveredFineItems.map((i) => ({
+              label: i.eventName || "",
+              sublabel: i.fineTypeName || "",
+              amount: i.amount || 0,
+              group: "fines",
+          }))
+        : activeReviewPayment?.metadata?.items?.map((i) => ({
+              label: i.title || "",
+              sublabel: i.paymentType || "fines",
+              amount: i.amount || 0,
+              group: i.paymentType || "fines",
+          })) || [];
 
     return (
         <div>
@@ -196,7 +301,7 @@ export function FineBreakdownDialog({ open, onOpenChange, fines, onSuccess }: Fi
                     (<>  
                     <div className="flex flex-col gap-2.5 rounded-md border border-[#2E7D32]/30 bg-[#AED581]/10 px-4 py-3">
                         {/* Header row */}
-                        <div className="flex items-center justify-between gap-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
                             <div className="flex items-center gap-2">
                                 <Banknote className="size-4 shrink-0 text-[#1B5E20]" />
                                 <span className="text-sm font-semibold text-[#1B5E20]">Payment Submissions</span>
@@ -204,15 +309,29 @@ export function FineBreakdownDialog({ open, onOpenChange, fines, onSuccess }: Fi
                                     {fines?.status.toLocaleUpperCase()}
                                 </Badge>
                             </div>
-                            {fines?.status === "pending" && (
-                                <Button 
-                                    size="sm" 
-                                    variant="outline" 
-                                    onClick={() => setPaymentOpen(true)}
-                                >
-                                    Review Payment
-                                </Button>
-                            )}
+                            <div className="flex flex-wrap items-center gap-1.5">
+                                {fines?.status === "pending" && (
+                                    <Button 
+                                        size="sm" 
+                                        variant="outline" 
+                                        onClick={handleOpenPendingReview}
+                                    >
+                                        Review Payment
+                                    </Button>
+                                )}
+                                {verifiedPayments
+                                    .filter((log) => Boolean(log.paymentProofId))
+                                    .map((log, idx, list) => (
+                                        <Button
+                                            key={log.id || `${log.paymentProofId}-${idx}`}
+                                            size="sm"
+                                            variant="outline"
+                                            onClick={() => handleOpenVerifiedPayment(log)}
+                                        >
+                                            View Payment{list.length > 1 ? ` (${idx + 1})` : ""}
+                                        </Button>
+                                    ))}
+                            </div>
                         </div>
 
                         {fineItems.length > 0 && paymentLogs.length > 0 && fines?.status !== "pending" &&(
@@ -548,7 +667,8 @@ export function FineBreakdownDialog({ open, onOpenChange, fines, onSuccess }: Fi
                         open={receiptOpen}
                         onOpenChange={(v) => {
                             setReceiptOpen(v);
-                            if (!v) {
+                            if (!v && closeDialogAfterReceipt) {
+                                setCloseDialogAfterReceipt(false);
                                 if (onSuccess && fines) onSuccess(fines);
                                 onOpenChange(false);
                             }
@@ -568,35 +688,59 @@ export function FineBreakdownDialog({ open, onOpenChange, fines, onSuccess }: Fi
                     
                     <PaymentReviewDialog
                         open={paymentOpen}
-                        onOpenChange={(open) => setPaymentOpen(open)}
-                        data={pendingPayment ? {
-                            studentName: fines?.userName || "",
-                            studentId: fines?.studentId || "",
-                            typeLabel: pendingPayment.paymentType?.toLocaleUpperCase() || "PAYMENT",
-                            lineItems: paymentCoveredFineItems?.map(i => ({ 
-                                label: i.eventName || "", 
-                                sublabel: i.fineTypeName || "", 
-                                amount: i.amount || 0, 
-                                group: "fines" 
-                            })) || [],
-                            showLineItemsTotal: !!(paymentCoveredFineItems?.length),
-                            amountPaid: pendingPayment.amount || 0,
-                            referenceNo: pendingPayment.referenceNumber,
-                            submittedAt: pendingPayment.submittedAt?.toDate().toLocaleString() || "",
-                            receiptContent: pendingPayment.imageUrl,
-                            declineRemarks: pendingPayment.rejectionReason,
-                            reviewedBy: pendingPayment.verifiedByName,
-                            reviewedAt: pendingPayment.verifiedAt?.toDate().toLocaleDateString() || "",
-                            paymentMethod: pendingPayment.paymentMethod,
-                            notes: pendingPayment.notes || (pendingPayment as any)?.metadata?.notes || "",
+                        onOpenChange={(open) => {
+                            setPaymentOpen(open);
+                            if (!open) {
+                                cancelProofLoad();
+                            }
+                        }}
+                        title={
+                            isPendingReview
+                                ? "Review Payment Submission"
+                                : "Verified Payment Details"
+                        }
+                        description={
+                            isPendingReview
+                                ? "Review the payment details and approve or reject the submission."
+                                : "View the verified payment details and uploaded proof of payment."
+                        }
+                        data={activeReviewPayment ? {
+                            studentName: activeReviewPayment.userName || fines?.userName || "",
+                            studentId: activeReviewPayment.studentId || fines?.studentId || "",
+                            typeLabel: activeReviewPayment.paymentType?.toLocaleUpperCase() || "PAYMENT",
+                            lineItems: reviewLineItems,
+                            showLineItemsTotal: reviewLineItems.length > 0,
+                            amountPaid: activeReviewPayment.amount || 0,
+                            referenceNo: activeReviewPayment.referenceNumber,
+                            submittedAt: activeReviewPayment.submittedAt?.toDate?.()?.toLocaleString() || "",
+                            receiptContent: activeReviewPayment.imageUrl,
+                            declineRemarks: activeReviewPayment.rejectionReason,
+                            reviewedBy: isPendingReview ? "" : activeReviewPayment.verifiedByName,
+                            reviewedAt: isPendingReview ? "" : activeReviewPayment.verifiedAt?.toDate?.()?.toLocaleDateString() || "",
+                            paymentMethod: activeReviewPayment.paymentMethod,
+                            notes: activeReviewPayment.notes || (activeReviewPayment as any)?.metadata?.notes || "",
                         } : null}
-                        onApprove={async () => {
-                            if (pendingPayment) await handleApprovalSucceed(pendingPayment);
-                        }}
-                        onReject={async (reason) => {
-                            if (pendingPayment) await handleRejectSucceed(pendingPayment, reason);
-                        }}
+                        onApprove={
+                            isPendingReview
+                                ? async () => {
+                                      if (activeReviewPayment) await handleApprovalSucceed(activeReviewPayment);
+                                  }
+                                : undefined
+                        }
+                        onReject={
+                            isPendingReview
+                                ? async (reason) => {
+                                      if (activeReviewPayment) await handleRejectSucceed(activeReviewPayment, reason);
+                                  }
+                                : undefined
+                        }
+                        onViewReceipt={
+                            !isPendingReview && activeReviewPayment
+                                ? () => handleViewVerifiedReceipt(activeReviewPayment)
+                                : undefined
+                        }
                         isProcessing={isSubmitting}
+                        isProofLoading={isLoadingProof}
                     />  
                     </>)
                     }

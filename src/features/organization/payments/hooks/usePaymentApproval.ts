@@ -19,6 +19,7 @@ import { useTermPeriod } from "../../term/hooks/useTermPeriod"
 import { getOrgById } from "@/firebase/organization"
 import { useAuth } from "@/hooks/useAuth"
 import { assertOnline, isAlreadySettledError, isOfflinePaymentError } from "@/firebase/payment/balanceGuard"
+import { HELPDESK_TOAST_ACTION } from "@/constants/links"
 
 
 export const usePaymentApproval = () => {
@@ -71,8 +72,9 @@ export const usePaymentApproval = () => {
                 }
                 await recalculateClearanceStatus(paymentOwner.id!, term);
                 
-                // Invalidate proof-of-payment cache for the owner
+                // Invalidate proof-of-payment caches for the owner
                 cacheService.invalidate(CACHE_KEYS.proofOfPaymentByUser(paymentOwner.id!, payment.orgId));
+                cacheService.invalidateByPrefix(`payments:proof:verified:user:${paymentOwner.id!}`);
 
                 const newReceiptData: ReceiptData = {
 
@@ -86,6 +88,8 @@ export const usePaymentApproval = () => {
                     paymentMethod: payment.paymentMethod,
                     AY: term!.AY,
                     semester: term!.semester,
+                    proofImageUrl: payment.imageUrl || undefined,
+                    referenceNo: payment.referenceNumber || undefined,
                 };
 
                 return {
@@ -98,7 +102,9 @@ export const usePaymentApproval = () => {
                 throw error;
             }
             console.error("Failed payment approval.", error)
-            toast.error("Failed payment approval, please contact the developer")
+            toast.error("Failed payment approval, please contact the developer", {
+                action: HELPDESK_TOAST_ACTION,
+            })
             
         }
     }
@@ -154,7 +160,9 @@ export const usePaymentApproval = () => {
 
         } catch (error) {
             console.error("Error rejecting payment.")
-            toast.error("Failed payment rejection, please contact the developer")
+            toast.error("Failed payment rejection, please contact the developer", {
+                action: HELPDESK_TOAST_ACTION,
+            })
             
         }
     }
@@ -183,7 +191,9 @@ export const usePaymentApproval = () => {
                 throw error;
             }
             console.error("Failed payment approval.", error)
-            toast.error("Failed payment approval, please contact the developer")
+            toast.error("Failed payment approval, please contact the developer", {
+                action: HELPDESK_TOAST_ACTION,
+            })
             
         }
     }

@@ -22,6 +22,7 @@ import { LoadingScreen } from "@/components/ui/loading-screen";
 import { cacheUtils } from "@/utils/cacheUtils";
 import { User } from "./AdminSidebar";
 import { Organization } from "@/constants/types";
+import { HelpdeskReferral } from "@/components/organization/general/HelpdeskReferral";
 
 
 interface NavContentProps {
@@ -225,6 +226,8 @@ export function NavContent({
                 </div>
               )}
             </div>
+            {/* Helpdesk */}
+            <HelpdeskReferral variant="sidebar" collapsed={collapsed} />
             {/* Sign out */}
             {collapsed ? (
               <Tooltip>

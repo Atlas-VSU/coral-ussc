@@ -52,6 +52,7 @@ export type FinesPaymentLog = {
   status: string;
   paidAt: Timestamp;
   verifiedBy?: string;
+  verifiedByName?: string;
   verifiedAt?: Timestamp;
   rejectionReason?: string;
   notes?: string;
