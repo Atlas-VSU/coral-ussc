@@ -6,6 +6,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { CardGridSkeleton } from "@/components/organization/skeleton/CardGridSkeleton"
 import { ClearanceStatus } from "../../clearance/types"
+import { getValidBlockingItems } from "@/firebase/payment/clearanceSyncUtils"
 
 interface UnpaidCardViewProps {
   paginatedUnpaid: ClearanceStatus[]
@@ -24,8 +25,8 @@ export function UnpaidCardView({ paginatedUnpaid, onOpenDetail, isLoading }: Unp
       {paginatedUnpaid.map(record => {
         let totalDue = 0
         let totalDuesNumber = 0
-        for (const [key, value] of Object.entries(record.blockingItems)) {
-          if (value.status === "unpaid") {
+        for (const value of getValidBlockingItems(record.blockingItems)) {
+          if (value.status === "unpaid" && value.balance > 0) {
             totalDue += value.balance;
             totalDuesNumber += 1;
           }

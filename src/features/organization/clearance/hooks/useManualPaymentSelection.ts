@@ -2,15 +2,15 @@
 
 import { useState, useMemo } from "react"
 import type { ClearanceStatus } from "../types"
-import { PaymentType } from "@/constants/types"
+import { getValidBlockingItems } from "@/firebase/payment/clearanceSyncUtils"
 
 export function useManualPaymentSelection(clearance: ClearanceStatus | null) {
   const items = useMemo(() => {
     if (!clearance) return []
-    return Object.entries(clearance.blockingItems)
-      .filter(([_, item]) => item.status === "unpaid" && !item.pendingReview && item.isRequiredForClearance)
-      .map(([refId, item]) => ({
-        refId,
+    return getValidBlockingItems(clearance.blockingItems)
+      .filter((item) => item.status === "unpaid" && !item.pendingReview && item.isRequiredForClearance)
+      .map((item) => ({
+        refId: item.referenceId,
         label: item.title,
         amount: item.balance,
         type: item.type,
