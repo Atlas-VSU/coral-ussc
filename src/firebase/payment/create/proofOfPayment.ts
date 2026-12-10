@@ -14,13 +14,22 @@ import { BlockingItem } from "@/features/organization/clearance/types";
 import { updateFeeStats, updateFineStats } from "@/firebase/stats/update/updateStats";
 import { getActiveTerm } from "@/firebase/term";
 import { Term } from "@/constants/types";
-import { buildClearanceId, recalculateClearanceStatus } from "@/firebase/clearance";
+import {
+  buildClearanceId,
+  invalidatePaymentAndClearanceCaches,
+} from "@/firebase/clearance";
 import { getOrgById } from "@/firebase/organization";
+import { isActiveFineItem } from "@/features/organization/fines/utils/fineComputations";
 import {
   assertOnline,
   computeSettledBalance,
   PaymentAlreadySettledError,
 } from "@/firebase/payment/balanceGuard";
+import {
+  BlockingItemMutation,
+  buildAtomicClearancePatch,
+  resolveAuthoritativeTerm,
+} from "@/firebase/payment/clearanceSyncUtils";
 
 export const createOnlineProofOfPayment = async (
     payment: PaymentFormData, type: string ) => {
@@ -261,18 +270,23 @@ export const createBulkOfflineProofOfPayment = async (
   userId: string,
   date?: Timestamp,
   feeItemKeys?: string[],
-  term?: Term
+  term?: Term,
+  clearanceDocId?: string
 ): Promise<BulkOfflinePaymentResult> => {
   assertOnline();
   const currentUser = await getCurrentUserData() as unknown as Member;
-  const activeTerm = term || await getActiveTerm();
+  const fallbackTerm = term || await getActiveTerm();
+  const dueWithTerm = dues.find((d) => d.academicYear && d.semester);
+  const activeTerm = resolveAuthoritativeTerm(dueWithTerm, fallbackTerm);
   if (!activeTerm) {
     throw new Error("Active term not found.");
   }
 
   const verifierId = currentUser.id || (currentUser as any).uid || "";
   const verifierName = `${currentUser.firstName || ""} ${currentUser.lastName || ""}`.trim();
-  const clearanceId = buildClearanceId(userId, currentUser.orgId, currentUser.accessLevel as number, activeTerm);
+  const clearanceId =
+    clearanceDocId ||
+    buildClearanceId(userId, currentUser.orgId, currentUser.accessLevel as number, activeTerm);
   const clearanceRef = doc(db, "clearanceStatus", clearanceId);
   const proofRef = doc(collection(db, "proofOfPayments"));
 
@@ -329,7 +343,7 @@ export const createBulkOfflineProofOfPayment = async (
     const now = Timestamp.now();
     const settledItems: BulkOfflinePaymentResult["settledItems"] = [];
     const settledRefIds: string[] = [];
-    const clearanceUpdates: Record<string, unknown> = {};
+    const clearanceItemUpdates: Record<string, BlockingItemMutation> = {};
     const feeUpdates: Array<{ ref: ReturnType<typeof doc>; data: Record<string, unknown> }> = [];
     const fineUpdates: Array<{ ref: ReturnType<typeof doc>; data: Record<string, unknown> }> = [];
     const fineItemUpdates: Array<{ ref: ReturnType<typeof doc>; data: Record<string, unknown> }> = [];
@@ -381,9 +395,11 @@ export const createBulkOfflineProofOfPayment = async (
         },
       });
 
-      clearanceUpdates[`blockingItems.${due.referenceId}.balance`] = settlement.newBalance;
-      clearanceUpdates[`blockingItems.${due.referenceId}.status`] = settlement.newBalance <= 0 ? "paid" : "unpaid";
-      clearanceUpdates[`blockingItems.${due.referenceId}.pendingReview`] = false;
+      clearanceItemUpdates[due.referenceId] = {
+        balance: settlement.newBalance,
+        status: settlement.newBalance <= 0 ? "paid" : "unpaid",
+        pendingReview: false,
+      };
 
       settledFeeTotal += settlement.appliedAmount;
       settledRefIds.push(due.referenceId);
@@ -404,7 +420,7 @@ export const createBulkOfflineProofOfPayment = async (
       if (fineData.status === FineStatus.PAID) continue;
 
       const unpaidItems = itemReads.filter(
-        ({ itemSnap }) => itemSnap.exists() && !itemSnap.data().isPaid && !itemSnap.data().isWaived
+        ({ itemSnap }) => itemSnap.exists() && isActiveFineItem(itemSnap.data()) && !itemSnap.data().isPaid && !itemSnap.data().isWaived
       );
       if (unpaidItems.length === 0) continue;
 
@@ -454,14 +470,25 @@ export const createBulkOfflineProofOfPayment = async (
       });
 
       for (const { due, itemRef, itemSnap } of unpaidItems) {
-        const itemAmount = Number(itemSnap.data()?.amount ?? due.balance) || 0;
+        const fineItemData = itemSnap.data();
+        const itemAmount = Number(fineItemData?.amount ?? due.balance) || 0;
+        const fineItemTerm =
+          resolveAuthoritativeTerm(
+            {
+              academicYear: fineItemData?.academicYear || fineData.academicYear,
+              semester: fineItemData?.semester || fineData.semester,
+            },
+            activeTerm
+          ) || activeTerm;
         fineItemUpdates.push({
           ref: itemRef,
           data: { isPaid: true, isPending: false },
         });
-        clearanceUpdates[`blockingItems.${due.referenceId}.balance`] = 0;
-        clearanceUpdates[`blockingItems.${due.referenceId}.status`] = "paid";
-        clearanceUpdates[`blockingItems.${due.referenceId}.pendingReview`] = false;
+        clearanceItemUpdates[due.referenceId] = {
+          balance: 0,
+          status: "paid",
+          pendingReview: false,
+        };
         settledRefIds.push(due.referenceId);
         settledItems.push({
           refId: due.referenceId,
@@ -469,8 +496,8 @@ export const createBulkOfflineProofOfPayment = async (
           amount: itemAmount,
           paymentType: "fines",
           parentFineId,
-          academicYear: activeTerm.AY,
-          semester: activeTerm.semester,
+          academicYear: fineItemTerm.AY,
+          semester: fineItemTerm.semester,
         });
       }
 
@@ -482,6 +509,12 @@ export const createBulkOfflineProofOfPayment = async (
     }
 
     const settledTotal = settledFeeTotal + settledFineTotal;
+    const clearanceData = clearanceSnap.exists() ? clearanceSnap.data() : null;
+    const proofTerm =
+      resolveAuthoritativeTerm(
+        settledItems[0],
+        resolveAuthoritativeTerm(clearanceData, activeTerm)
+      ) || activeTerm;
 
     // 3. ATOMIC WRITES
     transaction.set(proofRef, {
@@ -492,8 +525,8 @@ export const createBulkOfflineProofOfPayment = async (
       paymentType: payment.type,
       status: PaymentStatus.VERIFIED,
       submittedAt: now,
-      academicYear: activeTerm.AY,
-      semester: activeTerm.semester,
+      academicYear: proofTerm.AY,
+      semester: proofTerm.semester,
       metadata: { items: settledItems },
       itemKeys: feeItemKeys ?? [],
       verifiedBy: verifierId,
@@ -516,8 +549,15 @@ export const createBulkOfflineProofOfPayment = async (
     for (const u of fineItemUpdates) {
       transaction.update(u.ref, u.data);
     }
-    if (clearanceSnap.exists() && Object.keys(clearanceUpdates).length > 0) {
-      transaction.update(clearanceRef, clearanceUpdates);
+    if (clearanceSnap.exists() && Object.keys(clearanceItemUpdates).length > 0) {
+      const atomicClearancePatch = buildAtomicClearancePatch(
+        clearanceSnap.data(),
+        clearanceItemUpdates,
+        now
+      );
+      if (atomicClearancePatch) {
+        transaction.update(clearanceRef, atomicClearancePatch);
+      }
     }
 
     return {
@@ -528,20 +568,30 @@ export const createBulkOfflineProofOfPayment = async (
       settledFineTotal,
       settledRefIds,
       settledItems,
+      proofTerm,
     };
   });
 
-  // Post-commit stats & clearance sync (isolated so a network blip does not cause retry)
+  // Invalidate every affected cache slice across Payments, Clearance, Fines, and Fees
+  invalidatePaymentAndClearanceCaches({
+    orgId: currentUser.orgId,
+    userId,
+    clearanceId,
+    feeIds: feeDues.map((d) => d.referenceId),
+    fineIds: Array.from(fineDuesByParent.keys()),
+  });
+
+  // Post-commit stats sync (clearance status was already updated atomically inside the transaction)
   try {
+    const statsTerm = committed.proofTerm;
     if (committed.settledFineTotal > 0) {
-      await updateFineStats(`${activeTerm.AY}-${activeTerm.semester}-${currentUser.orgId}`, 0, committed.settledFineTotal);
+      await updateFineStats(`${statsTerm.AY}-${statsTerm.semester}-${currentUser.orgId}`, 0, committed.settledFineTotal);
     }
     if (committed.settledFeeTotal > 0) {
-      await updateFeeStats(`${activeTerm.AY}-${activeTerm.semester}-${currentUser.orgId}`, 0, committed.settledFeeTotal);
+      await updateFeeStats(`${statsTerm.AY}-${statsTerm.semester}-${currentUser.orgId}`, 0, committed.settledFeeTotal);
     }
-    await recalculateClearanceStatus(userId, activeTerm);
   } catch (postError) {
-    console.error("Bulk payment committed, but post-commit stats/clearance sync failed:", postError);
+    console.error("Bulk payment committed, but post-commit stats sync failed:", postError);
   }
 
   return {

@@ -9,7 +9,10 @@ import { StudentFines } from "@/features/organization/fines/types";
 import { PaymentFormData } from "@/lib/validators";
 import { FineStatus, PaymentStatus } from "@/constants/status";
 import { PaymentType, Term } from "@/constants/types";
-import { buildClearanceId, recalculateClearanceStatus } from "@/firebase/clearance";
+import {
+    buildClearanceId,
+    invalidatePaymentAndClearanceCaches,
+} from "@/firebase/clearance";
 import { recalculateFees } from "@/firebase/fees/update/recalculate";
 import { getFineItemsByFineId } from "@/firebase/fines/read/fines";
 import { BlockingItem } from "@/features/organization/clearance/types";
@@ -17,6 +20,7 @@ import { getActiveTerm } from "@/firebase/term";
 import { getOrgById } from "@/firebase/organization";
 import { generateReceiptId } from "@/features/organization/payments/utils";
 import { updateFineStats } from "@/firebase/stats/update/updateStats";
+import { isActiveFineItem } from "@/features/organization/fines/utils/fineComputations";
 import {
     assertOnline,
     computeSettledBalance,
@@ -24,6 +28,11 @@ import {
     isOfflinePaymentError,
     PaymentAlreadySettledError,
 } from "@/firebase/payment/balanceGuard";
+import {
+    BlockingItemMutation,
+    buildAtomicClearancePatch,
+    resolveAuthoritativeTerm,
+} from "@/firebase/payment/clearanceSyncUtils";
 
 export interface OfflineFinesPaymentResult {
     proofId: string;
@@ -55,13 +64,15 @@ export const addOfflineFinesPayment = async (
 ): Promise<OfflineFinesPaymentResult> => {
     assertOnline();
     const currentUser = await getCurrentUserData() as unknown as Member;
-    const activeTerm = term || await getActiveTerm();
+    const fallbackTerm = term || await getActiveTerm();
+    const activeTerm = resolveAuthoritativeTerm(fines, fallbackTerm);
     if (!activeTerm) {
         throw new Error("Active term not found.");
     }
 
     try {
-        const org = await getOrgById(fines.orgId || currentUser.orgId!);
+        const resolvedOrgId = fines.orgId || currentUser.orgId!;
+        const org = await getOrgById(resolvedOrgId);
         const receiptCode = generateReceiptId(org?.shortName || "USSC");
         const verifierId = currentUser.id || (currentUser as any).uid || "";
         const verifierName = `${currentUser.firstName || ""} ${currentUser.lastName || ""}`.trim();
@@ -70,7 +81,7 @@ export const addOfflineFinesPayment = async (
         const fineRef = doc(db, "fines", fines.id!);
         const proofRef = doc(collection(db, "proofOfPayments"));
         const historyRef = doc(collection(db, type, fines.id!, "paymentHistory"));
-        const clearanceId = buildClearanceId(fines.userId, currentUser.orgId, currentUser.accessLevel as number, activeTerm);
+        const clearanceId = buildClearanceId(fines.userId, resolvedOrgId, currentUser.accessLevel as number, activeTerm);
         const clearanceRef = doc(db, "clearanceStatus", clearanceId);
 
         const committed = await runTransaction(db, async (transaction) => {
@@ -95,7 +106,7 @@ export const addOfflineFinesPayment = async (
 
             // 2. Validate fresh server state to prevent duplicate/negative-balance writes
             const unpaidItems = itemSnaps.filter(
-                ({ snap }) => snap.exists() && !snap.data().isPaid && !snap.data().isWaived
+                ({ snap }) => snap.exists() && isActiveFineItem(snap.data()) && !snap.data().isPaid && !snap.data().isWaived
             );
 
             const accumulatedAmount = Number(fineData.accumulatedAmount) || 0;
@@ -162,7 +173,8 @@ export const addOfflineFinesPayment = async (
                 gcashReference: payRef || null,
                 status: PaymentStatus.VERIFIED,
                 paidAt: now,
-                verifiedBy: verifierName,
+                verifiedBy: verifierId || verifierName,
+                verifiedByName: verifierName,
                 verifiedAt: now,
                 rejectionReason: null,
                 notes: `Offline payment of ${settlement.appliedAmount} recorded for ${type}`,
@@ -187,13 +199,22 @@ export const addOfflineFinesPayment = async (
                 }
 
                 if (clearanceSnap?.exists() && unpaidItems.length > 0) {
-                    const clearanceUpdates: Record<string, unknown> = {};
+                    const itemMutations: Record<string, BlockingItemMutation> = {};
                     for (const { item } of unpaidItems) {
-                        clearanceUpdates[`blockingItems.${item.id}.balance`] = 0;
-                        clearanceUpdates[`blockingItems.${item.id}.status`] = "paid";
-                        clearanceUpdates[`blockingItems.${item.id}.pendingReview`] = false;
+                        itemMutations[item.id] = {
+                            balance: 0,
+                            status: "paid",
+                            pendingReview: false,
+                        };
                     }
-                    transaction.update(clearanceRef, clearanceUpdates);
+                    const atomicPatch = buildAtomicClearancePatch(
+                        clearanceSnap.data(),
+                        itemMutations,
+                        now
+                    );
+                    if (atomicPatch) {
+                        transaction.update(clearanceRef, atomicPatch);
+                    }
                 }
             }
 
@@ -210,13 +231,18 @@ export const addOfflineFinesPayment = async (
             };
         });
 
-        // Post-commit stats & clearance status sync (non-blocking so a network blip does not trigger duplicate retry)
+        // Invalidate every affected cache slice across Fines, Payments, and Clearance
         if (type === PaymentType.FINES && committed.amount > 0) {
+            invalidatePaymentAndClearanceCaches({
+                orgId: resolvedOrgId,
+                userId: fines.userId,
+                clearanceId,
+                fineIds: [fines.id!],
+            });
             try {
-                await updateFineStats(`${activeTerm.AY}-${activeTerm.semester}-${currentUser.orgId}`, 0, committed.amount);
-                await recalculateClearanceStatus(fines.userId, activeTerm);
+                await updateFineStats(`${activeTerm.AY}-${activeTerm.semester}-${resolvedOrgId}`, 0, committed.amount);
             } catch (postError) {
-                console.error("Payment committed, but post-commit stats/clearance sync failed:", postError);
+                console.error("Payment committed, but post-commit stats sync failed:", postError);
             }
         }
 
