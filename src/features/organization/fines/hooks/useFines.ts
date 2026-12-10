@@ -123,6 +123,9 @@ export function useFines({ initialStatusFilter = "all", itemsPerPage = 9 }: UseF
         cacheService.invalidateByPrefix('fines:all:');
         cacheService.invalidateByPrefix('fines:items:');
         cacheService.invalidateByPrefix('fines:student:');
+        cacheService.invalidateByPrefix('fines:count:');
+        cacheService.invalidateByPrefix('fines:countUnsettled:');
+        cacheService.invalidateByPrefix('fines:countWithFines:');
     }
     setCurrentPage(1);
     setFilterStatus("all");

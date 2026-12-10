@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { TableSkeleton } from "@/components/organization/skeleton/TableSkeleton"
 import { ClearanceStatus } from "../../clearance/types"
+import { getValidBlockingItems } from "@/firebase/payment/clearanceSyncUtils"
 
 interface UnpaidTableViewProps {
   totalCount: number
@@ -40,10 +41,10 @@ export function UnpaidTableView({ totalCount, paginatedUnpaid, onOpenDetail, isL
             </TableRow>
           ) : (
             paginatedUnpaid.map((record, index) => {
-                      let totalDue = 0
+              let totalDue = 0
                 let totalDuesNumber = 0
-                for (const [key, value] of Object.entries(record.blockingItems)) {
-                  if (value.status === "unpaid") {
+                for (const value of getValidBlockingItems(record.blockingItems)) {
+                  if (value.status === "unpaid" && value.balance > 0) {
                     totalDue += value.balance;
                     totalDuesNumber += 1;
                   }

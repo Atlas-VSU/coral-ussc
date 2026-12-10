@@ -12,6 +12,7 @@ import {
 } from "@/components/ui/dialog"
 import { Member, Program } from "../../members/types"
 import { BlockingItem, ClearanceStatus } from "../../clearance/types"
+import { getValidBlockingItems } from "@/firebase/payment/clearanceSyncUtils"
 
 interface LogPaymentDialogProps {
   open: boolean
@@ -41,7 +42,7 @@ export function LogPaymentDialog({
 }: LogPaymentDialogProps) {
 
   const unpaidDues = record
-    ? Object.values(record.blockingItems || {}).filter(
+    ? getValidBlockingItems(record.blockingItems).filter(
         (due) => due.status === "unpaid" && due.balance > 0
       )
     : []

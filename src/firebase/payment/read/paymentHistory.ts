@@ -49,7 +49,7 @@ export const getFinesVerifiedPaymentHistoriesByReferenceId = async (paymentRefer
 
 export const getPendingPaymentHistory = async (paymentTypeRefId: string, paymentType: string, paymentProofId: string) => {
     return cacheService.getOrFetch(
-        `payments:pending:${paymentType}:${paymentTypeRefId}`,
+        `payments:pending:${paymentType}:${paymentTypeRefId}:${paymentProofId}`,
         async () => {
             const subColRef = collection(db, paymentType, paymentTypeRefId, "paymentHistory");
             const querySnapshot = await getDocs(query(subColRef, where("paymentProofId", "==", paymentProofId)));
@@ -63,3 +63,22 @@ export const getPendingPaymentHistory = async (paymentTypeRefId: string, payment
         CACHE_DURATIONS.PAYMENT_HISTORY
     );
 }
+
+/**
+ * Fetches ALL paymentHistory documents linked to a specific proofOfPayments ID
+ * directly from Firestore (uncached) so multi-item fine approvals/rejections
+ * update every history record instead of leaving secondary rows stuck pending.
+ */
+export const getPaymentHistoriesByProofId = async (
+    paymentTypeRefId: string,
+    paymentType: string,
+    paymentProofId: string
+): Promise<FinesPaymentLog[]> => {
+    const subColRef = collection(db, paymentType, paymentTypeRefId, "paymentHistory");
+    const querySnapshot = await getDocs(
+        query(subColRef, where("paymentProofId", "==", paymentProofId))
+    );
+    return querySnapshot.docs.map(
+        (docSnap) => ({ id: docSnap.id, ...docSnap.data() } as FinesPaymentLog)
+    );
+};
