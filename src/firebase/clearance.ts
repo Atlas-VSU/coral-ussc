@@ -6,15 +6,86 @@ import { Fee, FeeWithPaymentHistory, PaymentMethod } from "@/features/organizati
 import { getFineByStudentId } from "./fines/read/fines";
 import { PaymentType, Term } from "@/constants/types";
 import { toast } from "sonner";
-import { getProofOfPaymentByUserId } from "./payment/read/proofOfPayment";
+import { getPendingProofOfPaymentsByUserId } from "./payment/read/proofOfPayment";
 import { cacheService, CACHE_KEYS, CACHE_DURATIONS } from "@/services/cacheService";
-import { usePaymentApproval } from "@/features/organization/payments/hooks/usePaymentApproval";
+import { approvePaymentService, rejectPaymentService } from "@/features/organization/payments/services/paymentApprovalService";
 import { updateStudentStats } from "./stats/update/updateStats";
 import { getActiveTerm } from "./term";
 import { getCurrentUserData } from "./users";
 import { Member } from "@/features/organization/members/types";
 import { UserData } from "@/hooks/useAuth";
 import { getOrgById } from "./organization";
+import { resolveAuthoritativeTerm } from "./payment/clearanceSyncUtils";
+import { deriveClearanceStatusFromBlockingItems } from "@/features/organization/fines/utils/fineComputations";
+import type { ProofOfPayment } from "@/features/organization/fines/types";
+
+export interface PaymentCacheInvalidationTarget {
+  orgId?: string | null;
+  userId?: string | null;
+  clearanceId?: string | null;
+  feeIds?: string[];
+  fineIds?: string[];
+}
+
+/**
+ * Invalidates every browser-persisted cache slice touched by a payment
+ * verification, rejection, manual payment log, or fine waiver so Clearance,
+ * Payments, Fines, and Fees tabs immediately reflect live Firestore state.
+ */
+export const invalidatePaymentAndClearanceCaches = ({
+  orgId,
+  userId,
+  clearanceId,
+  feeIds,
+  fineIds,
+}: PaymentCacheInvalidationTarget): void => {
+  if (clearanceId) {
+    cacheService.invalidate(CACHE_KEYS.clearanceDoc(clearanceId));
+  }
+
+  if (orgId) {
+    cacheService.invalidate(CACHE_KEYS.clearanceAll(orgId));
+    cacheService.invalidateByPrefix(`clearance:stats:${orgId}`);
+    cacheService.invalidateByPrefix(`clearance:count:${orgId}`);
+
+    cacheService.invalidate(CACHE_KEYS.proofOfPayments(orgId));
+    cacheService.invalidateByPrefix(`payments:stats:${orgId}`);
+    cacheService.invalidateByPrefix(`payments:count:${orgId}`);
+
+    cacheService.invalidateByPrefix(`fees:count:${orgId}`);
+    cacheService.invalidate(CACHE_KEYS.feesForOrg(orgId));
+    cacheService.invalidate(CACHE_KEYS.feesUnpaid(orgId));
+    cacheService.invalidate(CACHE_KEYS.finesAll(orgId));
+    cacheService.invalidate(CACHE_KEYS.finesUnpaid(orgId));
+  }
+
+  if (userId) {
+    if (orgId) {
+      cacheService.invalidate(CACHE_KEYS.proofOfPaymentByUser(userId, orgId));
+      cacheService.invalidate(CACHE_KEYS.feeStatusForClearance(userId, orgId));
+      cacheService.invalidateByPrefix(`payments:proof:pending:user:${userId}:${orgId}`);
+    }
+    cacheService.invalidateByPrefix(`payments:proof:verified:user:${userId}`);
+  }
+
+  for (const feeId of feeIds ?? []) {
+    if (!feeId) continue;
+    cacheService.invalidate(CACHE_KEYS.feeDoc(feeId));
+    cacheService.invalidate(CACHE_KEYS.feeLogs(feeId));
+  }
+
+  if ((fineIds?.length ?? 0) > 0) {
+    for (const fineId of fineIds ?? []) {
+      if (!fineId) continue;
+      cacheService.invalidate(CACHE_KEYS.fineDoc(fineId));
+      cacheService.invalidate(CACHE_KEYS.fineItems(fineId));
+      cacheService.invalidate(CACHE_KEYS.paymentHistory(fineId));
+    }
+    cacheService.invalidateByPrefix("fines:count:");
+    cacheService.invalidateByPrefix("fines:countUnsettled:");
+    cacheService.invalidateByPrefix("fines:countWithFines:");
+  }
+};
 
 /**
  * Builds a stable, per-term clearance document ID.
@@ -397,45 +468,34 @@ export const recalculateClearanceStatus = async (
   orgContext?: { uid: string; accessLevel: number }
 ) => {
   const currentUser = await getCurrentUserData() as unknown as Member;
-  const activeTerm = term || await getActiveTerm();
+  const fallbackTerm = await getActiveTerm();
+  const activeTerm = resolveAuthoritativeTerm(term, fallbackTerm);
+  if (!activeTerm) return;
   
   const orgIdToUse = orgContext ? orgContext.uid : currentUser.orgId;
   const accessLevelToUse = orgContext ? orgContext.accessLevel : currentUser.accessLevel!;
   
-  const id = buildClearanceId(userId, orgIdToUse, accessLevelToUse, activeTerm!);
+  const id = buildClearanceId(userId, orgIdToUse, accessLevelToUse, activeTerm);
   const clearanceRef = doc(db, 'clearanceStatus', id);
   const snapshot = await getDoc(clearanceRef);
   const clearance = snapshot.data() as ClearanceStatus;
 
   if (!clearance) return;
 
-  let status: 'cleared' | 'pending' | 'not_cleared' = 'cleared';
-  const items = Object.values(clearance.blockingItems || {});
-
-  const hasUnpaidRequiredItems = items.some(item =>
-    (item.status === 'unpaid' || item.balance > 0) && item.isRequiredForClearance
-  );
-
-  if (hasUnpaidRequiredItems) {
-    const hasPendingReview = items.some(item =>
-      (item.status === 'unpaid' || item.balance > 0) && item.isRequiredForClearance && item.pendingReview
-    );
-    status = hasPendingReview ? 'pending' : 'not_cleared';
-  }
+  const status = deriveClearanceStatusFromBlockingItems(clearance.blockingItems);
 
   const now = serverTimestamp();
   await updateDoc(clearanceRef, {
     status,
     updatedAt: now,
-    clearanceDate: status === 'cleared' ? now : null
+    clearanceDate: status === 'cleared' ? (clearance.clearanceDate ?? now) : null
   });
 
-  cacheService.invalidate(CACHE_KEYS.clearanceDoc(id));
-  // Invalidate aggregate counts/stats so they reflect the new status
-  if (clearance.orgId) {
-    cacheService.invalidateByPrefix(`clearance:stats:${clearance.orgId}`);
-    cacheService.invalidateByPrefix(`clearance:count:${clearance.orgId}`);
-  }
+  invalidatePaymentAndClearanceCaches({
+    orgId: clearance.orgId || orgIdToUse,
+    userId,
+    clearanceId: id,
+  });
 }
 
 // export const updateClearanceDocument = async (userId: string, orgId: string) => {
@@ -549,22 +609,38 @@ export const addStudentWithClearance = async (studentId: string, studentData: an
   }
 };
 
+const selectMatchingPendingProof = (
+  pendingProofs: ProofOfPayment[] | null,
+  referenceIds?: string[]
+): ProofOfPayment | null => {
+  if (!pendingProofs?.length) return null;
+  if (referenceIds?.length) {
+    const targetSet = new Set(referenceIds);
+    const matched = pendingProofs.find(
+      (proof) =>
+        proof.metadata?.items?.some(
+          (item) => targetSet.has(item.refId) || targetSet.has(item.parentFineId)
+        ) || targetSet.has(proof.referenceId)
+    );
+    if (matched) return matched;
+  }
+  return pendingProofs[0];
+};
+
 export const approvePaymentClearanceUpdate = async (
   userId: string,
-  // itemsToUpdate: { refId: string, type: PaymentType | string }[], 
-  // adminId: string,
-  // adminName: string,
   studentData?: { firstName: string; lastName: string; studentId: string; orgId: string },
-  // receiptCode?: string
+  term?: Term | null,
+  referenceIds?: string[],
 ) => {
-  const { _approvePayment } = usePaymentApproval();
-
-  const proof = await getProofOfPaymentByUserId(userId, studentData?.orgId);
+  const pendingProofs = await getPendingProofOfPaymentsByUserId(userId, studentData?.orgId, term);
+  const proof = selectMatchingPendingProof(pendingProofs, referenceIds);
   if (!proof) {
     toast.error("No pending payment found for this clearance. Please refresh and try again.");
     return;
   }
-  const result = await _approvePayment(proof);
+  // Delegate to the pure service — no React hooks involved.
+  const result = await approvePaymentService(proof, term ?? null, studentData?.orgId);
   toast.success("Payment clearance update approved successfully!");
   return result;
   //   console.log("Approving payment clearance update for items:------------", itemsToUpdate);
@@ -644,21 +720,19 @@ export const approvePaymentClearanceUpdate = async (
 
 export const rejectPaymentClearanceUpdate = async (
   userId: string,
-  //  itemsToUpdate: { refId: string, type: PaymentType | string }[], 
-  //  adminId: string,
-  //  adminName: string,
   reason: string,
-  studentData?: { firstName: string; lastName: string; studentId: string; orgId: string }
+  studentData?: { firstName: string; lastName: string; studentId: string; orgId: string },
+  term?: Term | null,
+  referenceIds?: string[],
 ) => {
-
-  const { _rejectPayment } = usePaymentApproval();
-
-  const proof = await getProofOfPaymentByUserId(userId, studentData?.orgId);
+  const pendingProofs = await getPendingProofOfPaymentsByUserId(userId, studentData?.orgId, term);
+  const proof = selectMatchingPendingProof(pendingProofs, referenceIds);
   if (!proof) {
     toast.error("No pending payment found for this clearance. Please refresh and try again.");
     return;
   }
-  const result = await _rejectPayment(proof, reason);
+  // Delegate to the pure service — no React hooks involved.
+  const result = await rejectPaymentService(proof, reason, term ?? null);
   toast.success("Payment was successfully rejected!");
   return result;
 
@@ -783,7 +857,8 @@ export const logManualPaymentClearanceUpdate = async (
     overallPaymentType as PaymentType,
     undefined,
     receiptCode,
-    term
+    term,
+    clearanceId
   );
 
   // else if(overallPaymentType === PaymentType.FINES) {
