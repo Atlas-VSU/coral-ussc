@@ -6,7 +6,8 @@
     "dev": "next dev --turbopack",
     "build": "next build --turbopack",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test": "node --experimental-transform-types --import ./scripts/test-loader.mjs --test \"src/**/__tests__/*.test.ts\""
   },
   "dependencies": {
     "@firebase/app-check": "^0.11.3",
