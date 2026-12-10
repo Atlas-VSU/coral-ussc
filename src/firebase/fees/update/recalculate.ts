@@ -34,6 +34,9 @@ export const recalculateFees = async (feeId: string, payment?: number | null) =>
                     balance: 0,
                     status: "paid",
                     userId: feeData.userId,
+                    orgId: feeData.orgId,
+                    academicYear: feeData.academicYear,
+                    semester: feeData.semester,
                 };
             }
             newPaidAmount = settlement.newPaidAmount;
@@ -41,7 +44,7 @@ export const recalculateFees = async (feeId: string, payment?: number | null) =>
         }
 
         let newStatus = "unpaid";
-        
+
         if (newBalance <= 0) {
             newStatus = "paid";
         } else if (newPaidAmount > 0) {
@@ -59,8 +62,8 @@ export const recalculateFees = async (feeId: string, payment?: number | null) =>
         let id = feeData.userId;
         const orgId = feeData.orgId || '';
         if (currentUser.accessLevel !== 3) {
-            id = feeData.userId+orgId;
-         }
+            id = feeData.userId + orgId;
+        }
 
         cacheService.invalidate(CACHE_KEYS.feeDoc(feeId));
         cacheService.invalidate(CACHE_KEYS.feesForOrg(orgId));
@@ -68,11 +71,14 @@ export const recalculateFees = async (feeId: string, payment?: number | null) =>
         cacheService.invalidate(CACHE_KEYS.clearanceDoc(id));
         cacheService.invalidate(CACHE_KEYS.clearanceAll(orgId));
 
-        return { 
-            success: true, 
-            balance: newBalance, 
+        return {
+            success: true,
+            balance: newBalance,
             status: newStatus,
-            userId: feeData.userId
+            userId: feeData.userId,
+            orgId: feeData.orgId,
+            academicYear: feeData.academicYear,
+            semester: feeData.semester,
         };
 
     } catch (error) {
