@@ -1,4 +1,5 @@
 import { PaymentType } from "@/constants/types"
+import { getValidBlockingItems } from "@/firebase/payment/clearanceSyncUtils"
 import type { BlockingItem } from "../types" // Adjust path to your actual types
 
 export type ItemStatus = "cleared" | "pending" | "not_cleared"
@@ -23,7 +24,7 @@ export function buildRequirementGroups(blockingItems: Record<string, BlockingIte
     "Fines": [],
   }
 
-  Object.entries(blockingItems).forEach(([id, item]) => {
+  getValidBlockingItems(blockingItems).forEach((item) => {
     const groupName = item.type === PaymentType.FEES ? "Fees" : "Fines";
     const status: ItemStatus = item.status === "paid" 
       ? "cleared" 
@@ -38,7 +39,7 @@ export function buildRequirementGroups(blockingItems: Record<string, BlockingIte
       amount: item.balance,
       status,
       pendingPayment: item.pendingReview,
-      referenceId: id,
+      referenceId: item.referenceId,
     })
   })
 

@@ -8,15 +8,27 @@ import { getAllMembersOfAnOrg} from "./members";
 import { getCurrentUserCount, getCurrentUserData } from "./users";
 import { FineStatus, PaymentStatus } from "@/constants/status";
 import { PaymentType, Term } from "@/constants/types";
-import { buildClearanceId, recalculateClearanceStatus } from "./clearance";
+import {
+    buildClearanceId,
+    invalidatePaymentAndClearanceCaches,
+    recalculateClearanceStatus,
+} from "./clearance";
 import { cacheService, CACHE_KEYS, CACHE_DURATIONS } from "@/services/cacheService";
 import { updateFeeStats, updateFineStats } from "./stats/update/updateStats";
 import { getActiveTerm } from "./term";
+import { getOrgById } from "./organization";
+import { generateReceiptId } from "@/features/organization/payments/utils";
+import { isActiveFineItem } from "@/features/organization/fines/utils/fineComputations";
 import {
     assertOnline,
     computeSettledBalance,
     PaymentAlreadySettledError,
 } from "./payment/balanceGuard";
+import {
+    BlockingItemMutation,
+    buildAtomicClearancePatch,
+    resolveAuthoritativeTerm,
+} from "./payment/clearanceSyncUtils";
 
 
 export const checkFeeTitleExist = async (title: string, academicYear: string, semester: string) => {
@@ -920,7 +932,8 @@ export const recordBulkManualPaymentAndUpdateClearance = async (
     overallPaymentType: PaymentType, // "fee", "fin", or "bulk payment"
     ref?: string,
     receipt?: string,
-    term?: Term
+    term?: Term,
+    clearanceDocId?: string
 ) => {
     try {
         assertOnline();
@@ -931,9 +944,19 @@ export const recordBulkManualPaymentAndUpdateClearance = async (
         const studentDataDoc = await getDoc(doc(db, "users", studentId));
         const studentData = studentDataDoc.data();
         const currentUser = await getCurrentUserData() as unknown as Member;
+        const fallbackTerm = term || await getActiveTerm();
+        const activeTerm = resolveAuthoritativeTerm(term, fallbackTerm);
+        if (!activeTerm) {
+            throw new Error("Active term not found.");
+        }
+
+        const finalAdminId = adminId || (currentUser as any)?.id || (currentUser as any)?.uid || "";
+        const finalAdminName = adminName || `${currentUser?.firstName || ""} ${currentUser?.lastName || ""}`.trim() || "Admin";
 
         const paymentProofRef = doc(collection(db, "proofOfPayments"));
-        const id = buildClearanceId(studentId, currentUser.orgId, currentUser.accessLevel as number, term!);
+        const id =
+            clearanceDocId ||
+            buildClearanceId(studentId, currentUser.orgId, currentUser.accessLevel as number, activeTerm);
         const clearanceRef = doc(db, 'clearanceStatus', id);
 
         const committed = await runTransaction(db, async (transaction) => {
@@ -986,7 +1009,7 @@ export const recordBulkManualPaymentAndUpdateClearance = async (
                 semester: string;
             }> = [];
             const settledItemKeys: string[] = [];
-            const clearanceUpdates: Record<string, unknown> = {};
+            const clearanceItemUpdates: Record<string, BlockingItemMutation> = {};
             const logsToWrite: Array<{ ref: ReturnType<typeof doc>; data: Record<string, unknown> }> = [];
             const docUpdates: Array<{ ref: ReturnType<typeof doc>; data: Record<string, unknown> }> = [];
 
@@ -1017,9 +1040,11 @@ export const recordBulkManualPaymentAndUpdateClearance = async (
                     },
                 });
 
-                clearanceUpdates[`blockingItems.${item.refId}.balance`] = settlement.newBalance;
-                clearanceUpdates[`blockingItems.${item.refId}.status`] = settlement.newBalance <= 0 ? "paid" : "unpaid";
-                clearanceUpdates[`blockingItems.${item.refId}.pendingReview`] = false;
+                clearanceItemUpdates[item.refId] = {
+                    balance: settlement.newBalance,
+                    status: settlement.newBalance <= 0 ? "paid" : "unpaid",
+                    pendingReview: false,
+                };
 
                 settledFeesTotal += settlement.appliedAmount;
                 settledItemKeys.push(data.feeItemId ?? item.refId);
@@ -1029,8 +1054,8 @@ export const recordBulkManualPaymentAndUpdateClearance = async (
                     amount: settlement.appliedAmount,
                     paymentType: PaymentType.FEES,
                     parentFineId: "",
-                    academicYear: data.academicYear || term!.AY,
-                    semester: data.semester || term!.semester,
+                    academicYear: data.academicYear || activeTerm.AY,
+                    semester: data.semester || activeTerm.semester,
                 };
                 settledMetadataItems.push(metaItem);
 
@@ -1046,8 +1071,8 @@ export const recordBulkManualPaymentAndUpdateClearance = async (
                         gcashReference: method === "gcash" && ref ? ref : null,
                         status: PaymentStatus.VERIFIED,
                         paidAt: now,
-                        verifiedBy: adminId,
-                        verifiedByName: adminName,
+                        verifiedBy: finalAdminId,
+                        verifiedByName: finalAdminName,
                         verifiedAt: now,
                         rejectionReason: null,
                         notes: `Manual payment recorded from clearance page. Item: ${item.refId}`,
@@ -1069,6 +1094,7 @@ export const recordBulkManualPaymentAndUpdateClearance = async (
                     ({ item, itemDoc }) =>
                         item.parentFineId === pId &&
                         itemDoc.exists() &&
+                        isActiveFineItem(itemDoc.data()) &&
                         !itemDoc.data().isPaid &&
                         !itemDoc.data().isWaived
                 );
@@ -1102,14 +1128,25 @@ export const recordBulkManualPaymentAndUpdateClearance = async (
 
                 const groupMetaItems = [];
                 for (const { item, itemRef, itemDoc } of groupReads) {
-                    const itemAmount = Number(itemDoc.data()?.amount ?? item.amount) || 0;
+                    const itemData = itemDoc.data();
+                    const itemAmount = Number(itemData?.amount ?? item.amount) || 0;
+                    const fineItemTerm =
+                        resolveAuthoritativeTerm(
+                            {
+                                academicYear: itemData?.academicYear || pData.academicYear,
+                                semester: itemData?.semester || pData.semester,
+                            },
+                            activeTerm
+                        ) || activeTerm;
                     docUpdates.push({
                         ref: itemRef,
                         data: { isPaid: true, isPending: false },
                     });
-                    clearanceUpdates[`blockingItems.${item.refId}.balance`] = 0;
-                    clearanceUpdates[`blockingItems.${item.refId}.status`] = "paid";
-                    clearanceUpdates[`blockingItems.${item.refId}.pendingReview`] = false;
+                    clearanceItemUpdates[item.refId] = {
+                        balance: 0,
+                        status: "paid",
+                        pendingReview: false,
+                    };
                     settledItemKeys.push(item.refId);
                     const metaItem = {
                         refId: item.refId,
@@ -1117,8 +1154,8 @@ export const recordBulkManualPaymentAndUpdateClearance = async (
                         amount: itemAmount,
                         paymentType: PaymentType.FINES,
                         parentFineId: pId,
-                        academicYear: term!.AY,
-                        semester: term!.semester,
+                        academicYear: fineItemTerm.AY,
+                        semester: fineItemTerm.semester,
                     };
                     groupMetaItems.push(metaItem);
                     settledMetadataItems.push(metaItem);
@@ -1137,8 +1174,8 @@ export const recordBulkManualPaymentAndUpdateClearance = async (
                         gcashReference: method === "gcash" && ref ? ref : null,
                         status: PaymentStatus.VERIFIED,
                         paidAt: now,
-                        verifiedBy: adminId,
-                        verifiedByName: adminName,
+                        verifiedBy: finalAdminId,
+                        verifiedByName: finalAdminName,
                         verifiedAt: now,
                         rejectionReason: null,
                         notes: `Manual payment recorded from clearance page. Items: ${groupReads.map((g) => g.item.refId).join(", ")}`,
@@ -1155,6 +1192,12 @@ export const recordBulkManualPaymentAndUpdateClearance = async (
             }
 
             const settledTotal = settledFeesTotal + settledFinesTotal;
+            const clearanceData = clearanceSnap.exists() ? clearanceSnap.data() : null;
+            const proofTerm =
+                resolveAuthoritativeTerm(
+                    settledMetadataItems[0],
+                    resolveAuthoritativeTerm(clearanceData, activeTerm)
+                ) || activeTerm;
 
             // ==========================================
             // 3. ATOMIC WRITES
@@ -1170,6 +1213,7 @@ export const recordBulkManualPaymentAndUpdateClearance = async (
                 studentId: studentData?.studentId || "",
                 userName: `${studentData?.firstName || ""} ${studentData?.lastName || ""}`.trim(),
                 paymentType: overallPaymentType,
+                paymentMethod: method,
                 referenceId: "bulk_transaction",
                 paymentHistoryId: [],
                 senderNumber: "",
@@ -1178,62 +1222,65 @@ export const recordBulkManualPaymentAndUpdateClearance = async (
                 imageUrl: "",
                 status: PaymentStatus.VERIFIED,
                 submittedAt: now,
-                verifiedBy: adminId,
-                verifiedByName: adminName,
+                verifiedBy: finalAdminId,
+                verifiedByName: finalAdminName,
                 verifiedAt: now,
                 rejectionReason: "",
                 notes: "Manual payment recorded from clearance page",
                 metadata: { items: settledMetadataItems },
                 itemKeys: settledItemKeys,
-                receiptCode: receipt,
+                receiptCode: receipt ?? "",
                 isArchived: false,
                 updatedAt: now,
-                academicYear: term!.AY,
-                semester: term!.semester,
+                academicYear: proofTerm.AY,
+                semester: proofTerm.semester,
             });
 
             for (const u of docUpdates) {
                 transaction.update(u.ref, u.data);
             }
 
-            if (clearanceSnap.exists() && Object.keys(clearanceUpdates).length > 0) {
-                transaction.update(clearanceRef, clearanceUpdates);
+            if (clearanceSnap.exists() && Object.keys(clearanceItemUpdates).length > 0) {
+                const atomicClearancePatch = buildAtomicClearancePatch(
+                    clearanceSnap.data(),
+                    clearanceItemUpdates,
+                    now
+                );
+                if (atomicClearancePatch) {
+                    transaction.update(clearanceRef, atomicClearancePatch);
+                }
             }
 
-            return { settledFeesTotal, settledFinesTotal };
+            return {
+                settledFeesTotal,
+                settledFinesTotal,
+                settledParentFineIds: uniqueParentFineIds,
+                settledFeeIds: feeItemsInput.map((i) => i.refId),
+                proofTerm,
+            };
         });
 
-        // Post-commit stats & clearance status sync (outside runTransaction so retries never double-deduct)
+        const orgId = currentUser.orgId || '';
+        invalidatePaymentAndClearanceCaches({
+            orgId,
+            userId: studentId,
+            clearanceId: id,
+            feeIds: committed.settledFeeIds,
+            fineIds: committed.settledParentFineIds,
+        });
+
+        // Post-commit stats sync (clearance status was already updated atomically inside the transaction)
         try {
+            const statsTerm = committed.proofTerm;
             if (committed.settledFinesTotal > 0) {
-                await updateFineStats(`${term!.AY}-${term!.semester}-${currentUser.orgId}`, 0, committed.settledFinesTotal);
+                await updateFineStats(`${statsTerm.AY}-${statsTerm.semester}-${orgId}`, 0, committed.settledFinesTotal);
             }
             if (committed.settledFeesTotal > 0) {
-                await updateFeeStats(`${term!.AY}-${term!.semester}-${currentUser.orgId}`, 0, committed.settledFeesTotal);
+                await updateFeeStats(`${statsTerm.AY}-${statsTerm.semester}-${orgId}`, 0, committed.settledFeesTotal);
             }
-            await recalculateClearanceStatus(studentId, term);
         } catch (postError) {
-            console.error("Clearance bulk payment committed, but post-commit stats/clearance sync failed:", postError);
+            console.error("Clearance bulk payment committed, but post-commit stats sync failed:", postError);
         }
-        const orgId = currentUser.orgId || '';
-        // Granular Invalidation
-        items.forEach(item => {
-            if (item.paymentType === PaymentType.FEES) {
-                cacheService.invalidate(CACHE_KEYS.feeDoc(item.refId));
-                cacheService.invalidate(CACHE_KEYS.feeLogs(item.refId));
-            }
-        });
-        cacheService.invalidate(CACHE_KEYS.clearanceDoc(id));
-        cacheService.invalidate(CACHE_KEYS.feeStatusForClearance(studentId, orgId));
-        cacheService.invalidate(CACHE_KEYS.proofOfPayments(orgId));
-
-        // cacheService.invalidate(CACHE_KEYS.feesForOrg(orgId));
-        // cacheService.invalidate(CACHE_KEYS.feesUnpaid(orgId));
-        cacheService.invalidate(CACHE_KEYS.clearanceAll(orgId));
-        cacheService.invalidateByPrefix(`fees:count:${orgId}`);
-        cacheService.invalidateByPrefix(`clearance:stats:${orgId}`);
-        cacheService.invalidateByPrefix(`clearance:count:${orgId}`);
-        cacheService.invalidateByPrefix(`payments:count:${orgId}`);
 
         // fetchFeesForOrg(orgId).catch(console.error);
         // fetchUnpaidFeesForOrg().catch(console.error);
@@ -1262,12 +1309,25 @@ export const recordManualPaymentAndUpdateClearance = async (
             throw new Error("Invalid payment amount");
         }
         const currentUser = await getCurrentUserData() as unknown as Member;
-        const term = termPeriod || await getActiveTerm();
+        const finalAdminId = adminId || (currentUser as any)?.id || (currentUser as any)?.uid || "";
+        const finalAdminName = adminName || `${currentUser?.firstName || ""} ${currentUser?.lastName || ""}`.trim() || "Admin";
+        const fallbackTerm = termPeriod || await getActiveTerm();
         const feeRef = doc(db, "fees", feeId);
+        const preReadFeeSnap = await getDoc(feeRef);
+        if (!preReadFeeSnap.exists()) {
+            throw new Error(`Fee document with ID ${feeId} does not exist.`);
+        }
+        const preReadFeeData = preReadFeeSnap.data() as Fee;
+        const resolvedOrgId = preReadFeeData.orgId || currentUser.orgId || "";
+        const term = resolveAuthoritativeTerm(preReadFeeData, fallbackTerm);
+        if (!term) {
+            throw new Error("Term could not be resolved for fee payment.");
+        }
+
         const paymentProofRef = doc(collection(db, "proofOfPayments"));
         const subCollectionRef = collection(feeRef, "paymentHistory");
         const newLogRef = doc(subCollectionRef);
-        const id = buildClearanceId(studentId, currentUser.orgId, currentUser.accessLevel as number, term!);
+        const id = buildClearanceId(studentId, resolvedOrgId, currentUser.accessLevel as number, term);
         const clearanceRef = doc(db, 'clearanceStatus', id);
 
         const studentData = await getDoc(doc(db, "users", studentId));
@@ -1304,8 +1364,8 @@ export const recordManualPaymentAndUpdateClearance = async (
                 paymentProofId: paymentProofRef.id,
                 status: PaymentStatus.VERIFIED,
                 paidAt: Timestamp.now(),
-                verifiedBy: adminId, 
-                verifiedByName: adminName, 
+                verifiedBy: finalAdminId,
+                verifiedByName: finalAdminName, 
                 verifiedAt: Timestamp.now(),
                 rejectionReason: null,
                 notes: "Manual payment recorded by admin",
@@ -1330,8 +1390,8 @@ export const recordManualPaymentAndUpdateClearance = async (
                 imageUrl: "",
                 status: PaymentStatus.VERIFIED,
                 submittedAt: Timestamp.now(),
-                verifiedBy: adminId,
-                verifiedByName: adminName,
+                verifiedBy: finalAdminId,
+                verifiedByName: finalAdminName,
                 verifiedAt: Timestamp.now(),
                 rejectionReason: "",
                 notes: "Manual payment recorded by admin",
@@ -1347,7 +1407,7 @@ export const recordManualPaymentAndUpdateClearance = async (
                     }]
                 },
                 itemKeys: [feeData.feeItemId],
-                receiptCode: receipt,
+                receiptCode: receipt ?? "",
                 isArchived: false,
                 updatedAt: Timestamp.now(),
                 academicYear: feeData.academicYear,
@@ -1361,39 +1421,37 @@ export const recordManualPaymentAndUpdateClearance = async (
             });
 
             if (clearanceSnap.exists()) {
-                transaction.update(clearanceRef, {
-                    [`blockingItems.${feeId}.balance`]: newBalance,
-                    [`blockingItems.${feeId}.status`]: newBalance <= 0 ? "paid" : "unpaid", 
-                    [`blockingItems.${feeId}.pendingReview`]: false,
-                });
+                const atomicClearancePatch = buildAtomicClearancePatch(
+                    clearanceSnap.data(),
+                    {
+                        [feeId]: {
+                            balance: newBalance,
+                            status: newBalance <= 0 ? "paid" : "unpaid",
+                            pendingReview: false,
+                        },
+                    },
+                    Timestamp.now()
+                );
+                if (atomicClearancePatch) {
+                    transaction.update(clearanceRef, atomicClearancePatch);
+                }
             }
 
             return settlement.appliedAmount;
         });
 
-        const orgId = currentUser.orgId || '';
-        try {
-            const clearance = await getDoc(clearanceRef);
-            if (clearance.exists()) {
-                const data = clearance.data();
-                const blockingItems = data.blockingItems || {};
-                const allCleared = Object.values(blockingItems).every(
-                    (item: any) => item.status === "paid" || item.balance <= 0
-                );
-                data.status = allCleared ? "cleared" : "not_cleared";
-                await setDoc(clearanceRef, data);
-            }
-            await updateFeeStats(`${term!.AY}-${term!.semester}-${orgId}`, 0, appliedAmount);
-            await recalculateClearanceStatus(studentId, term);
-        } catch (postError) {
-            console.error("Fee payment committed, but post-commit stats/clearance sync failed:", postError);
-        }
+        invalidatePaymentAndClearanceCaches({
+            orgId: resolvedOrgId,
+            userId: studentId,
+            clearanceId: id,
+            feeIds: [feeId],
+        });
 
-        cacheService.invalidate(CACHE_KEYS.feeDoc(feeId));
-        cacheService.invalidate(CACHE_KEYS.feeLogs(feeId));
-        cacheService.invalidate(CACHE_KEYS.clearanceDoc(id));
-        cacheService.invalidate(CACHE_KEYS.feeStatusForClearance(studentId, orgId));
-        cacheService.invalidate(CACHE_KEYS.proofOfPayments(orgId));
+        try {
+            await updateFeeStats(`${term.AY}-${term.semester}-${resolvedOrgId}`, 0, appliedAmount);
+        } catch (postError) {
+            console.error("Fee payment committed, but post-commit stats sync failed:", postError);
+        }
 
         return newLogRef.id;
     } catch (error) {
@@ -1416,14 +1474,31 @@ export const getFee = async (feeId: string) => {
     }
 }
 
-export const approvePaymentTransaction = async (feeId: string, paymentLogId: string, userId: string, term?: Term) => {
+export const approvePaymentTransaction = async (feeId: string, paymentLogId: string, adminUserId: string, term?: Term) => {
     try {
         const feeRef = doc(db, "fees", feeId);
         const paymentLogRef = doc(feeRef, "paymentHistory", paymentLogId);
         const currentUser = await getCurrentUserData() as unknown as Member;
+        const org = currentUser?.orgId ? await getOrgById(currentUser.orgId) : null;
+        const generatedReceiptCode = generateReceiptId(org?.shortName || "ORG");
+        const verifierId = adminUserId || currentUser?.id || "";
+        const verifierName = `${currentUser?.firstName || ""} ${currentUser?.lastName || ""}`.trim() || "Admin";
+        const preFeeSnap = await getDoc(feeRef);
+        if (!preFeeSnap.exists()) {
+            throw new Error(`Fee document with ID ${feeId} does not exist.`);
+        }
+        const preFeeData = preFeeSnap.data() as Fee;
+        const resolvedOrgId = preFeeData.orgId || currentUser?.orgId || "";
+        const resolvedTerm = resolveAuthoritativeTerm(preFeeData, term || await getActiveTerm());
+        const clearanceId = resolvedTerm
+            ? buildClearanceId(preFeeData.userId, resolvedOrgId, currentUser.accessLevel as number, resolvedTerm)
+            : null;
+        const clearanceRef = clearanceId ? doc(db, 'clearanceStatus', clearanceId) : null;
+
         const userId = await runTransaction(db, async (transaction) => {
             const feeDoc = await transaction.get(feeRef);
             const paymentLogDoc = await transaction.get(paymentLogRef);
+            const clearanceSnap = clearanceRef ? await transaction.get(clearanceRef) : null;
 
             if (!feeDoc.exists()) {
                 throw new Error(`Fee document with ID ${feeId} does not exist.`);
@@ -1447,22 +1522,24 @@ export const approvePaymentTransaction = async (feeId: string, paymentLogId: str
                 newStatus = "partial";
             }
 
+            const now = Timestamp.now();
             transaction.update(paymentLogRef, {
                 status: PaymentStatus.VERIFIED,
-                verifiedBy: userId,
-                verifiedByName: currentUser.firstName + " " + currentUser.lastName, 
-                verifiedAt: Timestamp.now(),
-                "metadata.updatedAt": Timestamp.now(),
+                verifiedBy: verifierId,
+                verifiedByName: verifierName, 
+                verifiedAt: now,
+                "metadata.updatedAt": now,
             });
 
             if (paymentLogData.paymentProofId) {
                 const proofRef = doc(db, "proofOfPayments", paymentLogData.paymentProofId);
                 transaction.update(proofRef, {
                     status: PaymentStatus.VERIFIED,
-                    verifiedBy: userId,
-                    verifiedByName: currentUser.firstName + " " + currentUser.lastName,
-                    verifiedAt: Timestamp.now(),
-                    "metadata.updatedAt": Timestamp.now(),
+                    verifiedBy: verifierId,
+                    verifiedByName: verifierName,
+                    verifiedAt: now,
+                    receiptCode: generatedReceiptCode,
+                    "metadata.updatedAt": now,
                 });
             }
 
@@ -1472,27 +1549,31 @@ export const approvePaymentTransaction = async (feeId: string, paymentLogId: str
                 status: newStatus,
             });
 
-            // Update Student's Clearance Document
-            const id = buildClearanceId(feeData.userId, currentUser.orgId, currentUser.accessLevel as number, term!);
-            const clearanceRef = doc(db, 'clearanceStatus', id);
-            transaction.update(clearanceRef, {
-                [`blockingItems.${feeId}.balance`]: newBalance,
-                [`blockingItems.${feeId}.status`]: newBalance <= 0 ? "paid" : "unpaid",
-                [`blockingItems.${feeId}.pendingReview`]: false,
-            });
+            if (clearanceRef && clearanceSnap?.exists()) {
+                const atomicClearancePatch = buildAtomicClearancePatch(
+                    clearanceSnap.data(),
+                    {
+                        [feeId]: {
+                            balance: newBalance,
+                            status: newBalance <= 0 ? "paid" : "unpaid",
+                            pendingReview: false,
+                        },
+                    },
+                    now
+                );
+                if (atomicClearancePatch) {
+                    transaction.update(clearanceRef, atomicClearancePatch);
+                }
+            }
             return feeData.userId;
         })
 
-        await recalculateClearanceStatus(userId);
-        const orgId = currentUser.orgId || '';
-        const term = await getActiveTerm();
-        const id = buildClearanceId(userId, currentUser.orgId, currentUser.accessLevel as number, term!);
-
-        cacheService.invalidate(CACHE_KEYS.feeDoc(feeId));
-        cacheService.invalidate(CACHE_KEYS.feeLogs(feeId));
-        cacheService.invalidate(CACHE_KEYS.clearanceDoc(id));
-        cacheService.invalidate(CACHE_KEYS.feeStatusForClearance(id, orgId));
-        cacheService.invalidate(CACHE_KEYS.proofOfPayments(orgId));
+        invalidatePaymentAndClearanceCaches({
+            orgId: resolvedOrgId,
+            userId,
+            clearanceId,
+            feeIds: [feeId],
+        });
 
         // cacheService.invalidate(CACHE_KEYS.feesForOrg(orgId));
         // cacheService.invalidate(CACHE_KEYS.feesUnpaid(orgId));
@@ -1507,14 +1588,29 @@ export const approvePaymentTransaction = async (feeId: string, paymentLogId: str
     }
 }
 
-export const rejectPaymentTransaction = async (feeId: string, paymentLogId: string, userId: string, rejectionReason: string) => {
+export const rejectPaymentTransaction = async (feeId: string, paymentLogId: string, adminUserId: string, rejectionReason: string, term?: Term) => {
     try {
         const feeRef = doc(db, "fees", feeId);
         const paymentLogRef = doc(feeRef, "paymentHistory", paymentLogId);
         const currentUser = await getCurrentUserData() as unknown as Member;
-        const userId = await runTransaction(db, async (transaction) => {
+        const verifierId = adminUserId || currentUser?.id || "";
+        const verifierName = `${currentUser?.firstName || ""} ${currentUser?.lastName || ""}`.trim() || "Admin";
+        const preFeeSnap = await getDoc(feeRef);
+        if (!preFeeSnap.exists()) {
+            throw new Error(`Fee document with ID ${feeId} does not exist.`);
+        }
+        const preFeeData = preFeeSnap.data() as Fee;
+        const resolvedOrgId = preFeeData.orgId || currentUser?.orgId || "";
+        const resolvedTerm = resolveAuthoritativeTerm(preFeeData, term || await getActiveTerm());
+        const clearanceId = resolvedTerm
+            ? buildClearanceId(preFeeData.userId, resolvedOrgId, currentUser.accessLevel as number, resolvedTerm)
+            : null;
+        const clearanceRef = clearanceId ? doc(db, 'clearanceStatus', clearanceId) : null;
+
+        const studentUserId = await runTransaction(db, async (transaction) => {
             const feeDoc = await transaction.get(feeRef);
             const paymentLogDoc = await transaction.get(paymentLogRef);
+            const clearanceSnap = clearanceRef ? await transaction.get(clearanceRef) : null;
 
             if (!feeDoc.exists()) {
                 throw new Error(`Fee document with ID ${feeId} does not exist.`);
@@ -1529,33 +1625,37 @@ export const rejectPaymentTransaction = async (feeId: string, paymentLogId: stri
 
             const currentPaidAmount = feeData.paidAmount || 0;
             const paymentAmount = paymentLogData.amount;
-            const newPaidAmount = currentPaidAmount - paymentAmount;
+            const newPaidAmount =
+                paymentLogData.status === PaymentStatus.VERIFIED
+                    ? Math.max(0, currentPaidAmount - paymentAmount)
+                    : currentPaidAmount;
             const newBalance = Math.max(0, feeData.amount - newPaidAmount);
-            let newStatus = "pending";
+            let newStatus = "unpaid";
             if (newBalance <= 0) {
                 newStatus = "paid";
             } else if (newPaidAmount > 0) {
                 newStatus = "partial";
             }
 
+            const now = Timestamp.now();
             transaction.update(paymentLogRef, {
                 status: PaymentStatus.REJECTED,
-                verifiedBy: userId,
-                verifiedByName: currentUser.firstName + " " + currentUser.lastName, 
-                verifiedAt: Timestamp.now(),
+                verifiedBy: verifierId,
+                verifiedByName: verifierName,
+                verifiedAt: now,
                 rejectionReason: rejectionReason,
-                "metadata.updatedAt": Timestamp.now(),
+                "metadata.updatedAt": now,
             });
 
             if (paymentLogData.paymentProofId) {
                 const proofRef = doc(db, "proofOfPayments", paymentLogData.paymentProofId);
                 transaction.update(proofRef, {
                     status: PaymentStatus.REJECTED,
-                    verifiedBy: userId,
-                    verifiedByName: currentUser.firstName + " " + currentUser.lastName,
-                    verifiedAt: Timestamp.now(),
+                    verifiedBy: verifierId,
+                    verifiedByName: verifierName,
+                    verifiedAt: now,
                     rejectionReason: rejectionReason,
-                    "metadata.updatedAt": Timestamp.now(),
+                    "metadata.updatedAt": now,
                 });
             }
 
@@ -1563,37 +1663,34 @@ export const rejectPaymentTransaction = async (feeId: string, paymentLogId: stri
                 paidAmount: newPaidAmount,
                 balance: newBalance,
                 status: newStatus,
-                "metadata.updatedAt": Timestamp.now(),
+                "metadata.updatedAt": now,
             });
 
-            // Update Student's Clearance Document
-            const term = await getActiveTerm();
-            const id = buildClearanceId(feeData.userId, currentUser.orgId, currentUser.accessLevel as number, term!);
-            const clearanceRef = doc(db, 'clearanceStatus', id);
-            transaction.update(clearanceRef, {
-                [`blockingItems.${feeId}.pendingReview`]: false,
-            });
+            if (clearanceRef && clearanceSnap?.exists()) {
+                const atomicClearancePatch = buildAtomicClearancePatch(
+                    clearanceSnap.data(),
+                    {
+                        [feeId]: {
+                            balance: newBalance,
+                            status: newBalance <= 0 ? "paid" : "unpaid",
+                            pendingReview: false,
+                        },
+                    },
+                    now
+                );
+                if (atomicClearancePatch) {
+                    transaction.update(clearanceRef, atomicClearancePatch);
+                }
+            }
             return feeData.userId;
-        })
+        });
 
-        await recalculateClearanceStatus(userId);
-        const orgId = currentUser.orgId || '';
-        const term = await getActiveTerm();
-        const id = buildClearanceId(userId, currentUser.orgId, currentUser.accessLevel as number, term!);
-
-        cacheService.invalidate(CACHE_KEYS.feeDoc(feeId));
-        cacheService.invalidate(CACHE_KEYS.feeLogs(feeId));
-        cacheService.invalidate(CACHE_KEYS.clearanceDoc(id));
-        cacheService.invalidate(CACHE_KEYS.feeStatusForClearance(id, orgId));
-        cacheService.invalidate(CACHE_KEYS.proofOfPayments(orgId));
-
-        // cacheService.invalidate(CACHE_KEYS.feesForOrg(orgId));
-        // cacheService.invalidate(CACHE_KEYS.feesUnpaid(orgId));
-        // cacheService.invalidate(CACHE_KEYS.clearanceAll(orgId));
-
-        // fetchFeesForOrg(orgId).catch(console.error);
-        // fetchUnpaidFeesForOrg().catch(console.error);
-        // fetchClearanceDocuments(orgId).catch(console.error);
+        invalidatePaymentAndClearanceCaches({
+            orgId: resolvedOrgId,
+            userId: studentUserId,
+            clearanceId,
+            feeIds: [feeId],
+        });
     } catch (error) {
         console.error("Error rejecting payment:", error);
         throw error;

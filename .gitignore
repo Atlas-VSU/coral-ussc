@@ -50,6 +50,7 @@ migrate-proof-of-payments.js
 rebuild-stats.js
 
 *mjs
+!/scripts/test-loader.mjs
 
 # unofficial docs
 .docs/

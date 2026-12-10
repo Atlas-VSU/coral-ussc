@@ -35,7 +35,7 @@ export type ProofOfPayment = {
     rejectionReason?: string;
     receiptCode?: string;
     notes?: string;
-    metadata: { items?: { amount: number, title: string, parentFineId: string, paymentType: string, refId: string, historyId?: string }[], semester?: string, academicYear?: string },
+    metadata: { items?: { amount: number, title: string, parentFineId: string, paymentType: string, refId: string, historyId?: string, academicYear?: string, semester?: string }[], semester?: string, academicYear?: string },
                 refundables?: { amount: number, title: string }[];
     isArchived: boolean;
     academicYear?: string;

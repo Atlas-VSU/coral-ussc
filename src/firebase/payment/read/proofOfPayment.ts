@@ -3,6 +3,7 @@ import { db } from "@/firebase/firebase.config";
 import { collection, doc, getCountFromServer, getDoc, getDocs, limit, orderBy, query, QueryConstraint, startAfter, where } from "firebase/firestore";
 import { cacheService, CACHE_KEYS, CACHE_DURATIONS } from "@/services/cacheService";
 import { getActiveTerm } from "@/firebase/term";
+import { resolveAuthoritativeTerm } from "@/firebase/payment/clearanceSyncUtils";
 
 
 export const getProofOfPaymentById = async (proofOfPaymentId: string) => {
@@ -136,24 +137,40 @@ export const getProofOfPaymentByUserId = async (userId: string, orgId?:string) =
 
 
 
-export const getPendingProofOfPaymentsByUserId = async (userId: string, orgId?:string) => {
+export const getPendingProofOfPaymentsByUserId = async (
+    userId: string,
+    orgId?: string,
+    selectedTerm?: { AY: string; semester: string } | null
+) => {
+    const fallbackTerm = selectedTerm ? null : await getActiveTerm();
+    const term = resolveAuthoritativeTerm(selectedTerm, fallbackTerm);
+    if (!term) return null;
+    const termKey = `${term.AY}-${term.semester}`;
+
     return cacheService.getOrFetch(
-        CACHE_KEYS.proofOfPaymentByUser(userId, orgId || 'unknown'),
+        `payments:proof:pending:user:${userId}:${orgId || "unknown"}:${termKey}`,
         async () => {
-          const term = await getActiveTerm();
             try {
-              const constraints = [where("isArchived", "==", false), where("userId", "==", userId),
-              where("status", "==", "pending"), where("academicYear", "==", term!.AY), where("semester", "==", term!.semester)];
+                const constraints = [
+                    where("isArchived", "==", false),
+                    where("userId", "==", userId),
+                    where("status", "==", "pending"),
+                    where("academicYear", "==", term.AY),
+                    where("semester", "==", term.semester),
+                ];
                 if (orgId) {
                     constraints.push(where("orgId", "==", orgId));
                 }
-                const docSnap = await getDocs(query(collection(db, "proofOfPayments"),
-                  ...constraints));
-                
+                const docSnap = await getDocs(
+                    query(collection(db, "proofOfPayments"), ...constraints)
+                );
+
                 if (docSnap.empty) {
                     return null;
                 }
-                const docs = docSnap.docs.map(doc => ({ id: doc.id, ...doc.data() } as ProofOfPayment));
+                const docs = docSnap.docs.map(
+                    (doc) => ({ id: doc.id, ...doc.data() } as ProofOfPayment)
+                );
                 return docs;
             } catch (error) {
                 console.error("Error fetching proof of payment:", error);

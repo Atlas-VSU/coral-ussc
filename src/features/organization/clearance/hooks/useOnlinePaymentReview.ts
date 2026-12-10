@@ -27,7 +27,11 @@ export function useOnlinePaymentReview(
         setLoading(true);
         try {
             const [pending, verified] = await Promise.all([
-                getPendingProofOfPaymentsByUserId(clearance.userId, clearance.orgId),
+                getPendingProofOfPaymentsByUserId(
+                    clearance.userId,
+                    clearance.orgId,
+                    resolvedTerm
+                ),
                 hasPaidItems
                     ? getVerifiedProofOfPaymentsByUserId(
                           clearance.userId,
