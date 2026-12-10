@@ -309,12 +309,16 @@ export function usePayments() {
     try {
       const currentUser = await getCurrentUserData() as unknown as Member;
       if (currentUser) {
-        cacheService.invalidate(CACHE_KEYS.finesUnpaid(currentUser.orgId!));
-        cacheService.invalidate(CACHE_KEYS.feesUnpaid(currentUser.orgId!));
-        cacheService.invalidate(CACHE_KEYS.clearanceAll(currentUser.orgId!));
+        const orgId = currentUser.orgId!;
+        cacheService.invalidate(CACHE_KEYS.finesUnpaid(orgId));
+        cacheService.invalidate(CACHE_KEYS.feesUnpaid(orgId));
+        cacheService.invalidate(CACHE_KEYS.clearanceAll(orgId));
+        cacheService.invalidateByPrefix(`clearance:stats:${orgId}`);
+        cacheService.invalidateByPrefix(`clearance:count:${orgId}`);
+        cacheService.invalidateByPrefix("clearance:doc:");
       }
       
-      unpaidCursorsRef.current[unpaidPage - 1] = undefined;
+      unpaidCursorsRef.current = {};
       await fetchUnpaid();
     } finally {
       setIsRefreshingUnpaid(false);
